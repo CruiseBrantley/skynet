@@ -7,7 +7,7 @@ const agentMemory = require('../AgentMemory')
 const SelfHealingEngine = require('./SelfHealingEngine')
 const DiscordResponder = require('./DiscordResponder')
 const { createMockInteraction } = require('./createMockInteraction')
-const { COMMAND_REGEX, MUTATION_TOOLS } = require('./constants')
+const { MUTATION_TOOLS, stripBotPrefix } = require('./constants')
 const gatekeeper = require('../System1Gatekeeper')
 
 const SENSITIVE_ACTIONS = new Set([
@@ -37,19 +37,20 @@ class AgentTurnManager {
   async evaluatePendingWork ({ ollamaContext, executedTools = [], assistantText = '', channelHistory, visualActionExecuted = false }) {
     const trimmed = (assistantText || '').trim()
 
-    // Deterministic protocol check: Leaked command syntax or unexecuted tool tags are NEVER a sufficient final response
-    if (/<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd]|<<<[a-zA-Z0-9_-]+|\{"tool_calls"|<tool_call>/i.test(trimmed)) {
+    // Deterministic protocol check: Leaked raw JSON/XML tool tags are NEVER a sufficient final response
+    if (/\{"tool_calls"|<tool_call>/i.test(trimmed)) {
       logger.info('AgentTurnManager: Deterministic pending check: Assistant leaked unexecuted command syntax.')
       return {
         isPending: true,
         isSufficient: false,
+        isRawOrSimulated: true,
         reason: 'Assistant leaked unexecuted tool command syntax instead of answering the question',
         suggestedAction: 'Execute the command or provide a natural answer without command tags'
       }
     }
 
-    // Deterministic protocol check: Status placeholders or bullet progress lines are NEVER a sufficient final response
-    if (/^\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?$/i.test(trimmed) || /^[•✓]\s+/.test(trimmed)) {
+    // Deterministic protocol check: Status placeholders are NEVER a sufficient final response
+    if (/^\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?$/i.test(trimmed)) {
       logger.info('AgentTurnManager: Deterministic pending check: Assistant echoed a status placeholder.')
       return {
         isPending: true,
@@ -75,7 +76,10 @@ class AgentTurnManager {
       }
     }
 
-    const userPrompt = channelHistory?.messages?.find(m => m.role === 'user')?.content || 'User request'
+    const userMessages = (channelHistory?.messages || [])
+      .filter(m => m.role === 'user' && typeof m.content === 'string' && !m.content.startsWith('[TOOL OBSERVATION') && !m.content.startsWith('[SYSTEM'))
+    const userPrompt = (userMessages.length > 0 ? userMessages[userMessages.length - 1].content : '').trim() || 'User request'
+
     const executedNames = executedTools.map(t => (typeof t === 'string' ? t : t.name)).join(', ') || 'None'
 
     // System 1 Fast Semantic Evaluation (Model-Driven Decision Engine)
@@ -83,6 +87,7 @@ class AgentTurnManager {
       try {
         const toolObservations = (channelHistory?.messages || [])
           .filter(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('[TOOL OBSERVATION'))
+          .filter(m => !m.content.includes('Action "add_reaction"') && !m.content.includes('Action "remove_reaction"') && !m.content.includes('Action "send_message"'))
           .map(m => m.content)
           .join('\n\n')
 
@@ -104,10 +109,18 @@ class AgentTurnManager {
           },
           is_sufficient: {
             type: 'noul',
-            instructions: 'Is the assistant reply sufficient, fully answering the request or asking a clarifying question, rather than stopping prematurely or failing to answer?',
+            instructions: 'Is the assistant reply sufficient, fully answering the request or acknowledging the user, rather than stopping prematurely or failing to answer?',
             criteria: {
-              true: 'The assistant fully answered the user request or asked a direct clarifying question to proceed.',
+              true: 'The assistant fully answered the user request, provided a polite closing or acknowledgment (e.g. "you\'re welcome", gratitude), or asked a direct clarifying question.',
               false: 'The assistant stopped prematurely, gave an unfulfilled promise of work, or left the request unanswered.'
+            }
+          },
+          raw_or_simulated_tool_output: {
+            type: 'noul',
+            instructions: 'Is the assistant reply formatted as an unexecuted/simulated tool call, raw tool execution results, system logs, or simulated tool observations instead of a synthesized conversational answer to the user?',
+            criteria: {
+              true: 'The assistant reply outputs unexecuted/fake tool call syntax (e.g. [Tool: ...], JSON tool arguments, XML tool tags), raw tool execution logs, uncombined/unfiltered tool results, Tool/Status/Result blocks, or simulated system observations instead of speaking directly to the user.',
+              false: 'The assistant reply is a synthesized, natural-language conversational response written directly for the user.'
             }
           }
         }
@@ -123,13 +136,29 @@ class AgentTurnManager {
           }
         }
 
-        const s1Res = await this.system1Client.systemOne({ state: s1State, questions: s1Questions, timeout: 5000 })
+        const s1Res = await this.system1Client.systemOne({ state: s1State, questions: s1Questions, timeout: 15000 })
         const intermediateIntentProb = s1Res?.answers?.intermediate_intent?.noul
         const isSufficientProb = s1Res?.answers?.is_sufficient?.noul
+        const rawOrSimulatedProb = s1Res?.answers?.raw_or_simulated_tool_output?.noul
         const hallucinatedProb = s1Res?.answers?.grounded?.probabilities?.hallucinated
 
         if (typeof intermediateIntentProb === 'number') {
-          logger.info(`AgentTurnManager: System 1 evaluation: intermediate_intent=${intermediateIntentProb.toFixed(3)}, is_sufficient=${typeof isSufficientProb === 'number' ? isSufficientProb.toFixed(3) : 'N/A'}${typeof hallucinatedProb === 'number' ? `, hallucinated=${hallucinatedProb.toFixed(3)}` : ''}`)
+          logger.info(`AgentTurnManager: System 1 evaluation: intermediate_intent=${intermediateIntentProb.toFixed(3)}, is_sufficient=${typeof isSufficientProb === 'number' ? isSufficientProb.toFixed(3) : 'N/A'}${typeof rawOrSimulatedProb === 'number' ? `, raw_or_simulated=${rawOrSimulatedProb.toFixed(3)}` : ''}${typeof hallucinatedProb === 'number' ? `, hallucinated=${hallucinatedProb.toFixed(3)}` : ''}`)
+
+          if (typeof rawOrSimulatedProb === 'number' && rawOrSimulatedProb >= 0.70) {
+            logger.warn(`AgentTurnManager: System 1 detected raw or simulated tool output (raw_or_simulated=${rawOrSimulatedProb.toFixed(3)} >= 0.70)`)
+            return {
+              isPending: true,
+              isSufficient: false,
+              isRawOrSimulated: true,
+              reason: executedTools.length === 0
+                ? 'System 1 detected simulated or unexecuted tool output blocks instead of real tool execution or natural dialogue'
+                : 'System 1 detected raw, uncombined tool execution output instead of a synthesized response',
+              suggestedAction: executedTools.length === 0
+                ? 'Do not simulate or fabricate tool execution results. Invoke the required tools directly using native tool calls, or provide a synthesized natural-language response'
+                : 'Combine, filter, and synthesize the tool observations into a direct, natural conversational response for the user without raw tool headers or logs'
+            }
+          }
 
           if (typeof hallucinatedProb === 'number' && hallucinatedProb >= 0.75) {
             logger.warn(`AgentTurnManager: System 1 detected ungrounded/hallucinated reply (hallucinated=${hallucinatedProb.toFixed(3)} >= 0.75)`)
@@ -164,12 +193,10 @@ class AgentTurnManager {
             }
           }
 
-          if (typeof isSufficientProb === 'number' && isSufficientProb >= 0.55 && intermediateIntentProb < 0.30) {
-            return {
-              isPending: false,
-              isSufficient: true,
-              reason: 'System 1 confirmed complete response'
-            }
+          return {
+            isPending: false,
+            isSufficient: true,
+            reason: 'System 1 confirmed complete response'
           }
         }
       } catch (s1Err) {
@@ -185,10 +212,11 @@ class AgentTurnManager {
           content: 'You are an autonomous AI Turn Coordinator. Analyze whether the Assistant\'s proposed reply is a complete, finished response to the User Request, or if it stopped prematurely with unfinished work, conversational intent promises, or a failure.\n' +
             'Evaluation Rules:\n' +
             '1. "is_sufficient: false" if the Assistant states intent to do work, inspect, check, or fix something (e.g., "I will inspect...", "Let me check...", "I need to look at...", "I will start with..."), but stopped with text commentary without executing the action tool in this turn.\n' +
-            '2. "is_sufficient: false" if the Assistant output raw/malformed tool command syntax (e.g. <<<RUN_COMMAND...>>> or unparsed JSON) instead of natural dialogue or an executed tool.\n' +
+            '2. "is_sufficient: false" if the Assistant output raw/malformed tool call syntax (e.g. unparsed JSON tool arguments or fake tool tags) instead of natural dialogue or an executed tool.\n' +
             '3. "is_sufficient: false" if the user request requires an action or inspection and the Assistant only provided intermediate commentary without completing the task.\n' +
             '4. "is_sufficient: false" (Grounding Failure) if tools were executed to retrieve files, inspect code, or fetch data, but the proposed reply contradicts, ignores, or fails to use the facts from the tool observations.\n' +
-            '5. "is_sufficient: true" ONLY when the Assistant has fully and accurately answered/resolved the request using the tool observations, OR when the Assistant is actively blocked and asking the user a direct clarifying question.\n' +
+            '5. "is_sufficient: false" if the Assistant outputs simulated/fabricated tool execution results when no tools were executed, or dumps raw, uncombined tool logs/headers instead of a synthesized conversational response.\n' +
+            '6. "is_sufficient: true" ONLY when the Assistant has fully and accurately answered/resolved the request using a synthesized natural response, OR when the Assistant is actively blocked and asking the user a direct clarifying question.\n' +
             'Respond ONLY with a valid JSON object matching this schema:\n' +
             '{"is_sufficient": boolean, "reason": "brief explanation", "suggested_action": "what tool, inspection, or step to run next if insufficient"}'
         },
@@ -249,7 +277,7 @@ class AgentTurnManager {
     const isActionTask = Boolean(params.ollamaContext?.isCodeTask)
     const hasTools = (params.executedTools || []).length > 0
 
-    if (/<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd]|<<<[a-zA-Z0-9_-]+|\{"tool_calls"|<tool_call>/i.test(trimmed)) {
+    if (/\{"tool_calls"|<tool_call>/i.test(trimmed)) {
       return true
     }
 
@@ -269,6 +297,44 @@ class AgentTurnManager {
     }
 
     return false
+  }
+
+  /**
+   * Enriches ollamaContext with code synthesis instructions and any explicitly mentioned slash command source
+   * when System 1 routes a request to code_or_repair.
+   */
+  _enrichCodeTaskContext (ollamaContext = {}, channelHistory = {}, userPrompt = '') {
+    let sysPrompt = ollamaContext.systemPrompt || ''
+    if (!sysPrompt.includes('[SYSTEM DIRECTIVE: CODE & ERROR REMEDIATION SYNTHESIS]')) {
+      sysPrompt += '\n\n[SYSTEM DIRECTIVE: CODE & ERROR REMEDIATION SYNTHESIS]\nIf creating, fixing, or patching a Discord slash command or internal action, you MUST invoke create_slash_command or create_action via tool calls in your response.\nNEVER output conversational promises like "Fixing it now" or "Let me check" without executing the tool in the same turn.'
+      try {
+        const commandManager = require('../commandManager')
+        if (typeof commandManager.listSlashCommands === 'function') {
+          const allRegistered = commandManager.listSlashCommands() || []
+          const recentMessages = (channelHistory?.messages || []).slice(-4)
+          for (const cmd of allRegistered) {
+            const cmdPattern = new RegExp(`\\b(\\/?${cmd.name})\\b`, 'i')
+            if (cmdPattern.test(userPrompt) || recentMessages.some(m => cmdPattern.test(m.content || ''))) {
+              const inspectRes = commandManager.inspectSlashCommand(cmd.name)
+              if (inspectRes?.success && inspectRes.content) {
+                sysPrompt += `\n\n[EXISTING SOURCE CODE FOR SLASH COMMAND "/${cmd.name}"]:\n\`\`\`javascript\n${inspectRes.content}\n\`\`\`\nTo fix or update this command, output create_slash_command with name "${cmd.name}" and the complete corrected JavaScript code.`
+              }
+            }
+          }
+        }
+      } catch (err) {
+        logger.warn(`AgentTurnManager: Failed to auto-inspect commands for code task: ${err.message}`)
+      }
+    }
+    if (ollamaContext && typeof ollamaContext === 'object') {
+      ollamaContext.isCodeTask = true
+      ollamaContext.systemPrompt = sysPrompt
+    }
+    return {
+      ...ollamaContext,
+      isCodeTask: true,
+      systemPrompt: sysPrompt
+    }
   }
 
   /**
@@ -339,7 +405,7 @@ class AgentTurnManager {
 
   /**
    * Extracts one or more structured tool calls from raw model text or native response.
-   * Handles native responseData.message.tool_calls, {"tool_calls": [...]}, <tool_call> blocks, <<<RUN_COMMAND>>>, and raw JSON.
+   * Handles native responseData.message.tool_calls, {"tool_calls": [...]}, <tool_call> blocks, and raw JSON.
    */
   extractToolCalls (text, responseData = null) {
     const results = []
@@ -381,59 +447,7 @@ class AgentTurnManager {
       return result
     }
 
-    // 1. Check for <<<RUN_COMMAND: {...}>>> tags (supports multiple tags and unclosed tags at boundaries)
-    const runCommandRegex = /<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd]:?\s*(\{[\s\S]*?)(?:>>>|(?=<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd])|$)/g
-    let match
-    while ((match = runCommandRegex.exec(text)) !== null) {
-      try {
-        const rawJsonBlock = match[1].trim()
-        const repaired = jsonrepair(disambiguateDuplicateKeys(rawJsonBlock))
-        const parsed = JSON.parse(repaired)
-        const name = (parsed.command || parsed.tool || parsed.action || parsed.name || '').trim().replace(/^\/+/, '').toLowerCase()
-        const args = parsed.params || parsed.arguments || parsed.args || { ...parsed }
-        delete args.command
-        delete args.tool
-        delete args.action
-        delete args.name
-        delete args.params
-        delete args.arguments
-        delete args.args
-
-        if (args.command_arg && !args.command) args.command = args.command_arg
-        if (args.tool_arg && !args.tool) args.tool = args.tool_arg
-        if (args.action_arg && !args.action) args.action = args.action_arg
-        if (args.name_arg && !args.name) args.name = args.name_arg
-        if (args.cmd && !args.command) args.command = args.cmd
-
-        if (name) {
-          results.push({ name, arguments: args, rawMatch: match[0] })
-        }
-      } catch (e) {
-        logger.warn('AgentTurnManager: Failed to parse RUN_COMMAND tag: ' + e.message)
-      }
-    }
-
-    if (results.length > 0) return results
-
-    // 1b. Check for named RUN_COMMAND format: <<<RUN_COMMAND: <name> {...}>>>
-    const namedCommandRegex = /<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd]:?\s*([a-zA-Z0-9_-]+)\s*(\{[\s\S]*?)(?:>>>|(?=<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd])|$)/g
-    let namedMatch
-    while ((namedMatch = namedCommandRegex.exec(text)) !== null) {
-      try {
-        const name = namedMatch[1].trim().replace(/^\/+/, '').toLowerCase()
-        const repaired = jsonrepair(disambiguateDuplicateKeys(namedMatch[2].trim()))
-        const args = JSON.parse(repaired)
-        if (name) {
-          results.push({ name, arguments: args, rawMatch: namedMatch[0] })
-        }
-      } catch (e) {
-        logger.warn('AgentTurnManager: Failed to parse named RUN_COMMAND tag: ' + e.message)
-      }
-    }
-
-    if (results.length > 0) return results
-
-    // 2. Check for standard tool_calls object: {"tool_calls": [...]}
+    // 1. Check for standard tool_calls object: {"tool_calls": [...]}
     const toolCallRegex = /\{[\s\r\n]*"tool_calls"[\s\r\n]*:\s*(\[[\s\S]*?\])[\s\r\n]*\}/i
     const tcMatch = text.match(toolCallRegex)
     if (tcMatch) {
@@ -665,7 +679,9 @@ class AgentTurnManager {
         durationMs: Date.now() - startEpoch
       }).catch(() => {})
 
-      if (!result.success) {
+      const outputStr = typeof result.output === 'string' ? result.output : JSON.stringify(result.output)
+
+      if (!result.success && !ActionExecutor.isBuiltInAction?.(rawCmdName)) {
         const actionObj = ActionExecutor._actions?.[rawCmdName]
         if (actionObj) {
           SelfHealingEngine.proposeActionFix({
@@ -673,7 +689,7 @@ class AgentTurnManager {
             description: actionObj.description,
             schema: actionObj.schema,
             code: actionObj.execute?.toString() || '',
-            error: result.error,
+            error: result.error || outputStr,
             params: args,
             interaction,
             client: interaction.client
@@ -681,10 +697,9 @@ class AgentTurnManager {
         }
       }
 
-      const outputStr = typeof result.output === 'string' ? result.output : JSON.stringify(result.output)
       return {
         success: result.success,
-        output: result.success ? (outputStr || 'Action executed successfully.') : 'Action failed: ' + result.error,
+        output: result.success ? (outputStr || 'Action executed successfully.') : `Action failed: ${result.error || outputStr || 'Unknown error'}`,
         error: result.error
       }
     } else {
@@ -793,28 +808,41 @@ class AgentTurnManager {
       .map(m => m.content)
       .pop() || ''
 
-    // Phase 4: Fast-Path vs Slow-Path Routing
+    // Phase 4: Unified 3-Way System 1 Pre-Turn Routing (chat vs tools vs code_or_repair)
     let isFastChat = false
+    let isCodeRoute = Boolean(ollamaContext?.isCodeTask)
     if (!isProactive && availableToolsSchema.length > 0 && userPrompt && this.system1Client && typeof this.system1Client.systemOne === 'function') {
       try {
-        const routeState = `[USER REQUEST]:\n${userPrompt.slice(0, 500)}`
+        const recentNonSystem = (channelHistory?.messages || [])
+          .filter(m => m.role !== 'system' && typeof m.content === 'string')
+          .slice(-3)
+        const routeState = recentNonSystem.length > 1
+          ? `[RECENT CONVERSATION]:\n${recentNonSystem.slice(0, -1).map(m => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 250)}`).join('\n')}\n\n[USER REQUEST]:\n${userPrompt.slice(0, 500)}`
+          : `[USER REQUEST]:\n${userPrompt.slice(0, 500)}`
+
         const routeQuestions = {
           route: {
             type: 'choice',
-            instructions: 'Does this user message require searching files, running code, Discord management, or external tools, or is it a general conversation, greeting, opinion, or direct question answerable without tools?',
+            instructions: 'Classify how the assistant should handle the user request based on the recent conversation:',
             criteria: {
-              chat: 'General conversation, greeting, chit-chat, opinion, banter, or direct knowledge answerable without tool execution.',
-              tools: 'Requires inspecting files, running commands, reading system state, Discord actions, web search, or specialized tools.'
+              chat: 'General conversation, greeting, chit-chat, opinion, personal venting, banter, or direct knowledge answerable without tool execution.',
+              tools: 'Requires looking up real-time info, web search, reading system state/logs, Discord actions, or executing existing tools.',
+              code_or_repair: 'Explicitly asks the bot to write code, create or modify a Discord slash command or internal action, or patch/fix broken bot code.'
             }
           }
         }
-        const routeRes = await this.system1Client.systemOne({ state: routeState, questions: routeQuestions, timeout: 6000 })
-        const chatProb = routeRes?.answers?.route?.probabilities?.chat
-        const toolsProb = routeRes?.answers?.route?.probabilities?.tools
+        const routeRes = await this.system1Client.systemOne({ state: routeState, questions: routeQuestions, timeout: 15000 })
+        const probs = routeRes?.answers?.route?.probabilities || routeRes?.answers?.route || {}
+        const chatProb = probs.chat
+        const toolsProb = probs.tools
+        const codeProb = probs.code_or_repair ?? 0
 
         if (typeof chatProb === 'number') {
-          logger.info(`AgentTurnManager: Fast-path route evaluation: chat=${chatProb.toFixed(3)}, tools=${typeof toolsProb === 'number' ? toolsProb.toFixed(3) : 'N/A'}`)
-          if (chatProb >= 0.85 || (typeof toolsProb === 'number' && toolsProb < 0.15)) {
+          logger.info(`AgentTurnManager: Pre-turn route evaluation: chat=${chatProb.toFixed(3)}, tools=${typeof toolsProb === 'number' ? toolsProb.toFixed(3) : 'N/A'}, code_or_repair=${codeProb.toFixed(3)}`)
+          if (codeProb >= 0.60) {
+            isCodeRoute = true
+            logger.info('AgentTurnManager: System 1 classified turn as code_or_repair. Enabling code synthesis context.')
+          } else if (chatProb >= 0.70 && codeProb < 0.10 && (typeof toolsProb !== 'number' || toolsProb < 0.30)) {
             isFastChat = true
             logger.info('AgentTurnManager: Fast-path activated (pure conversation). Skipping tool schema on step 0.')
           }
@@ -823,6 +851,14 @@ class AgentTurnManager {
         logger.warn(`AgentTurnManager: Fast-path routing check bypassed: ${routeErr.message}`)
       }
     }
+
+    // If classified as code_or_repair (or explicitly passed isCodeTask), enrich systemPrompt with code directive and command source
+    const baseOllamaContext = isCodeRoute
+      ? this._enrichCodeTaskContext(ollamaContext, channelHistory, userPrompt)
+      : ollamaContext
+
+    let forceNoToolsNextStep = false
+    let duplicateSkipCount = 0
 
     for (let step = 0; step < maxSteps; step++) {
       logger.info(`AgentTurnManager: Executing turn step ${step + 1}/${maxSteps}`)
@@ -833,15 +869,18 @@ class AgentTurnManager {
         interaction.streamToken.reset()
       }
 
-      // Step 0 on fast-path: omit tool schema to avoid JSON catalog and grammar overhead
-      const stepTools = (step === 0 && isFastChat) ? [] : availableToolsSchema
+      // Step 0 on fast-path (or after a duplicate-tool cycle break): omit tool schema to force clean text response
+      const isStep0FastChat = step === 0 && isFastChat
+      const stepTools = (isStep0FastChat || forceNoToolsNextStep) ? [] : availableToolsSchema
+      forceNoToolsNextStep = false
 
       // Stream Isolation: Suppress streaming during tool planning turns, but stream directly on fast-path
       const queryFn = this.queryOllamaWithContext || require('../ollama').queryOllamaWithContext
       const turnContext = {
-        ...ollamaContext,
+        ...baseOllamaContext,
         tools: stepTools,
-        ...(isProactive ? { num_predict: 80, think: false, isCodeTask: false } : {})
+        ...(isStep0FastChat ? { commandsContext: '' } : {}),
+        ...(isProactive ? { num_predict: 80, think: false, isCodeTask: false, commandsContext: '' } : {})
       }
 
       const onToken = (step === 0 && isFastChat && typeof interaction.streamToken === 'function')
@@ -866,7 +905,12 @@ class AgentTurnManager {
       // Case A: Model output has NO tool calls -> Final Answer Turn
       // ─────────────────────────────────────────────────────────────
       if (toolCalls.length === 0) {
-        let candidateReply = rawContent.replace(COMMAND_REGEX, '').trim()
+        let candidateReply = rawContent.trim()
+        if (candidateReply) {
+          candidateReply = stripBotPrefix(candidateReply, this.botName)
+            .replace(/\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?/gi, '')
+            .trim()
+        }
 
         // If tools executed without a visual action, but model stopped with empty text, trigger dedicated synthesis
         if (executedTools.length > 0 && !sharedState.visualActionExecuted && !candidateReply) {
@@ -888,13 +932,18 @@ class AgentTurnManager {
             this.botName,
             null // Do not stream partial text to Discord; evaluate in memory first
           )
-          candidateReply = (synthResponse?.message?.content || '').replace(COMMAND_REGEX, '').trim()
+          candidateReply = (synthResponse?.message?.content || '').trim()
         }
 
         finalReplyContent = candidateReply
 
         let pendingEval = { isPending: false }
-        if (!isProactive) {
+        const looksLikeLeakedToolSyntax = Boolean(
+          finalReplyContent &&
+          /\[\s*(?:Tool|Action|TOOL OBSERVATION|SYSTEM)\b|<<<|```json\s*\{\s*"(?:action|tool|name)"/i.test(finalReplyContent)
+        )
+        const skipPostTurnEval = isProactive || (step === 0 && isFastChat && Boolean(finalReplyContent) && !looksLikeLeakedToolSyntax)
+        if (!skipPostTurnEval) {
           pendingEval = await this.evaluatePendingWork({
             ollamaContext,
             executedTools,
@@ -902,6 +951,8 @@ class AgentTurnManager {
             channelHistory,
             visualActionExecuted: sharedState.visualActionExecuted
           })
+        } else if (step === 0 && isFastChat && finalReplyContent) {
+          logger.info('AgentTurnManager: Skipping post-turn System 1 evaluation on clean pure-conversation fast-path.')
         }
 
         if (pendingEval.isPending && pendingPromptCount < 2 && step < maxSteps - 1) {
@@ -924,22 +975,28 @@ class AgentTurnManager {
           continue
         }
 
-        // If retries exhausted or step limit reached, check for actual leaked tool syntax or empty content
-        const hasLeakedToolSyntax = /<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd]|<<<[a-zA-Z0-9_-]+|\{"tool_calls"|<tool_call>/i.test(finalReplyContent)
-        if (hasLeakedToolSyntax || (!finalReplyContent && !sharedState.visualActionExecuted)) {
-          logger.warn(`AgentTurnManager: Step ${step + 1} produced unparsable tool syntax or empty content after retries. Suppressing invalid final reply.`)
+        // If retries exhausted or step limit reached, suppress raw/simulated tool output or empty content
+        if (pendingEval.isRawOrSimulated || (!finalReplyContent && !sharedState.visualActionExecuted && !isProactive)) {
+          logger.warn(`AgentTurnManager: Step ${step + 1} produced unexecuted/simulated tool output or empty content after retries. Suppressing invalid final reply.`)
           finalReplyContent = 'I was unable to complete the requested actions to answer your question. Please try again or rephrase.'
         } else if (pendingEval.isPending && (finalReplyContent || '').length < 30) {
-          // If response is excessively short and still flagged pending, provide polite fallback
-          logger.warn(`AgentTurnManager: Step ${step + 1} produced incomplete reply after retries. Suppressing.`)
-          finalReplyContent = 'I was unable to complete the requested actions to answer your question. Please try again or rephrase.'
+          if (sharedState.visualActionExecuted) {
+            logger.info(`AgentTurnManager: Step ${step + 1} concluded with visual action executed. Suppressing redundant error text.`)
+            finalReplyContent = ''
+          } else {
+            logger.info(`AgentTurnManager: Step ${step + 1} concluded with short response (${(finalReplyContent || '').length} chars).`)
+          }
         }
 
         if (finalReplyContent) {
-          finalReplyContent = finalReplyContent
+          finalReplyContent = stripBotPrefix(finalReplyContent, this.botName)
             .replace(/\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?/gi, '')
-            .replace(/^[•✓]\s+.*$/gm, '')
             .trim()
+        }
+
+        if (!finalReplyContent && !sharedState.visualActionExecuted && !isProactive) {
+          logger.warn(`AgentTurnManager: Step ${step + 1} content was emptied during cleaning. Supplying informative fallback.`)
+          finalReplyContent = 'I was unable to complete the requested actions to answer your question. Please try again or rephrase.'
         }
 
         if (finalReplyContent) {
@@ -955,19 +1012,118 @@ class AgentTurnManager {
       logger.info(`AgentTurnManager: Step ${step + 1} extracted ${toolCalls.length} tool calls: ${toolCalls.map(t => t.name).join(', ')}`)
 
       // Clean assistant message to record in history
-      const cleanAssistantText = rawContent.replace(COMMAND_REGEX, '').trim()
+      const cleanAssistantText = rawContent.trim()
       channelHistory.messages.push({ role: 'assistant', content: cleanAssistantText || rawContent })
+
+      // Parallelize batches of safe read-only tool calls emitted in the same step
+      const PARALLEL_SAFE_TOOLS = new Set([
+        'web_search', 'http_request', 'recall', 'fetch_messages', 'fetch_feed',
+        'get_twitch_status', 'get_host_stats', 'get_command_logs', 'get_command_stats',
+        'get_reactions', 'read_state', 'read_system_file', 'list_tasks',
+        'list_slash_commands', 'inspect_slash_command'
+      ])
+      const canRunParallel = toolCalls.length > 1 && toolCalls.every(tc =>
+        PARALLEL_SAFE_TOOLS.has(tc.name) &&
+        !SENSITIVE_ACTIONS.has(tc.name) &&
+        !highImpactActions.has(tc.name)
+      )
+
+      if (canRunParallel) {
+        const toRun = []
+        for (const toolCall of toolCalls) {
+          const toolSig = `${toolCall.name}:${JSON.stringify(toolCall.arguments)}`
+          if (executedSignatures.has(toolSig)) {
+            duplicateSkipCount++
+            if (duplicateSkipCount >= 2) {
+              logger.warn(`AgentTurnManager: Cycle detected for duplicate tool "${toolCall.name}" (${duplicateSkipCount} skips). Disabling tools on next step to force final answer.`)
+              forceNoToolsNextStep = true
+              channelHistory.messages.push({
+                role: 'user',
+                content: `[SYSTEM: Loop cycle detected: Tool "${toolCall.name}" was already executed earlier in this turn with identical arguments and its output is already in the conversation above. Do NOT call any more tools. Formulate your final response to the user now.]`
+              })
+            } else {
+              logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
+              channelHistory.messages.push({
+                role: 'user',
+                content: `[TOOL OBSERVATION for "${toolCall.name}"]: Skipped duplicate execution — identical action already executed in this turn. Use the previous result above and either call a different tool or write your final response now.`
+              })
+            }
+            continue
+          }
+          executedSignatures.add(toolSig)
+          tracker.startAction(toolCall.name, toolCall.arguments)
+          toRun.push(toolCall)
+        }
+
+        if (toRun.length > 0) {
+          if (!sharedState.primaryResponseUsed && typeof interaction.showStatus === 'function') {
+            const statusText = interaction.isWeb ? tracker.renderWebStatus() : tracker.renderDiscordProgress()
+            await interaction.showStatus(statusText).catch(() => {})
+          }
+
+          logger.info(`AgentTurnManager: Executing ${toRun.length} read-only tool calls in parallel: ${toRun.map(t => t.name).join(', ')}`)
+          const parallelResults = await Promise.all(
+            toRun.map(async (toolCall) => {
+              const executionResult = await this.executeToolCall({
+                name: toolCall.name,
+                args: toolCall.arguments,
+                interaction,
+                database,
+                sharedState
+              })
+              return { toolCall, executionResult }
+            })
+          )
+
+          for (const { toolCall, executionResult } of parallelResults) {
+            executedTools.push({
+              name: toolCall.name,
+              arguments: toolCall.arguments,
+              success: executionResult.success
+            })
+            tracker.finishAction(toolCall.name, executionResult.success)
+            const sanitizedOutput = AgentTurnManager.sanitizeObservation(executionResult.output)
+            channelHistory.messages.push({
+              role: 'user',
+              content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`
+            })
+          }
+
+          if (!sharedState.primaryResponseUsed && typeof interaction.showStatus === 'function') {
+            const statusText = interaction.isWeb ? tracker.renderWebStatus() : tracker.renderDiscordProgress()
+            await interaction.showStatus(statusText).catch(() => {})
+          }
+        }
+        continue
+      }
 
       for (const toolCall of toolCalls) {
         const toolSig = `${toolCall.name}:${JSON.stringify(toolCall.arguments)}`
 
         // Check strict duplicate execution within same turn
         if (executedSignatures.has(toolSig)) {
-          logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
-          channelHistory.messages.push({
-            role: 'user',
-            content: `[TOOL OBSERVATION for "${toolCall.name}"]: Skipped duplicate execution — identical action already executed in this turn.`
-          })
+          duplicateSkipCount++
+          if (toolSig === lastToolSignature) {
+            consecutiveSameToolCount++
+          } else {
+            lastToolSignature = toolSig
+            consecutiveSameToolCount = 2
+          }
+
+          if (duplicateSkipCount >= 2 || consecutiveSameToolCount >= 3) {
+            logger.warn(`AgentTurnManager: Cycle detected for duplicate tool "${toolCall.name}" (${duplicateSkipCount} skips). Disabling tools on next step to force final answer.`)
+            forceNoToolsNextStep = true
+            channelHistory.messages.push({
+              role: 'user',
+              content: `[SYSTEM: Loop cycle detected: Tool "${toolCall.name}" was already executed earlier in this turn with identical arguments and its output is already in the conversation above. Do NOT call any more tools. Formulate your final response to the user now.]`
+            })
+          } else {
+            logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
+            channelHistory.messages.push({
+              role: 'user',
+              content: `[TOOL OBSERVATION for "${toolCall.name}"]: Skipped duplicate execution — identical action already executed in this turn. Use the previous result above and either call a different tool or write your final response now.`
+            })
+          }
           continue
         }
 
@@ -1096,11 +1252,10 @@ class AgentTurnManager {
         this.botName,
         null
       )
-      finalReplyContent = (synthResponse?.message?.content || '').replace(COMMAND_REGEX, '').trim()
+      finalReplyContent = (synthResponse?.message?.content || '').trim()
       if (finalReplyContent) {
-        finalReplyContent = finalReplyContent
+        finalReplyContent = stripBotPrefix(finalReplyContent, this.botName)
           .replace(/\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?/gi, '')
-          .replace(/^[•✓]\s+.*$/gm, '')
           .trim()
       }
 
@@ -1114,6 +1269,7 @@ class AgentTurnManager {
 
     // Resolve @mentions back to <@ID> using persistent mention resolver
     if (finalReplyContent) {
+      finalReplyContent = stripBotPrefix(finalReplyContent, this.botName).trim()
       if (isProactive) {
         const isNoop = ['NOOP', '[NOOP]', 'NONE', '[NONE]'].includes(finalReplyContent.trim().toUpperCase())
         if (isNoop) {
@@ -1136,6 +1292,23 @@ class AgentTurnManager {
         replyContent: finalReplyContent,
         sharedState
       })
+
+      // Non-blocking System-1-gated background memory distillation (thread context, user facts, lessons, server events)
+      if (!isProactive && finalReplyContent && userPrompt) {
+        const { distillTurnAsync } = require('./MemoryDistiller')
+        const speakerName = interaction.member?.displayName || interaction.user?.displayName || interaction.user?.username || ''
+        distillTurnAsync({
+          userPrompt,
+          assistantReply: finalReplyContent,
+          recentMessages: channelHistory?.messages || [],
+          guildId: interaction.guildId || null,
+          channelId: interaction.channelId || interaction.channel?.id || null,
+          channelName: interaction.channel?.name || '',
+          isThread: Boolean(interaction.channel?.isThread?.()),
+          userName: speakerName,
+          system1Client: this.system1Client
+        })
+      }
 
       // Ephemeral Turn Scratchpad Hygiene:
       // Retain only the initial user prompt, system prompt, and final assistant response

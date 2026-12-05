@@ -1,6 +1,6 @@
 const { MessageFlags } = require('discord.js')
 const logger = require('../../logger')
-const { THOUGHT_SCRUB_REGEX, BOILERPLATE_SCRUB_REGEX, ID_SCRUB_REGEX } = require('./constants')
+const { THOUGHT_SCRUB_REGEX, BOILERPLATE_SCRUB_REGEX, ID_SCRUB_REGEX, stripBotPrefix } = require('./constants')
 const { splitMessage } = require('./splitMessage')
 
 class DiscordResponder {
@@ -11,16 +11,16 @@ class DiscordResponder {
   async sendFinalResponse ({ interaction, replyContent, sharedState }) {
     const wasStreamed = (typeof interaction.streamToken?.hasEdited === 'function' && interaction.streamToken.hasEdited()) || false
 
-    const cleanReply = (replyContent || '')
+    let cleanReply = (replyContent || '')
       .replace(/<think[\s\S]*?(?:<\/think>|$)/gi, '')
       .replace(/<thought[\s\S]*?(?:<\/thought>|$)/gi, '')
-      .replace(/<<<RUN_COMMAND:[\s\S]*?>>>/g, '')
       .replace(BOILERPLATE_SCRUB_REGEX, '')
       .replace(ID_SCRUB_REGEX, '')
       .replace(THOUGHT_SCRUB_REGEX, '')
       .replace(/\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?/gi, '')
-      .replace(/^[•✓]\s+.*$/gm, '')
       .trim()
+
+    cleanReply = stripBotPrefix(cleanReply, this.botName).trim()
 
     // 1. Proactive interjection responses: strictly single message, max 400 chars, no follow-ups
     if (interaction.isProactive) {
@@ -68,7 +68,16 @@ class DiscordResponder {
           await interaction.deleteReply().catch(() => {})
         }
       } else {
-        await interaction.deleteReply().catch(() => {})
+        const hasBoilerplate = Boolean(replyContent && /I am (?:a |an )?[\s\S]*?developed by Google[\s\S]*?\.|How may I assist you today\?|As a large language model[\s\S]*?\./i.test(replyContent))
+        if (hasBoilerplate) {
+          await interaction.deleteReply().catch(() => {})
+        } else {
+          try {
+            await interaction.editReply({ content: 'I encountered an error formulating a response. Please try again or rephrase your request.' })
+          } catch (err) {
+            logger.error(`DiscordResponder: Failed to editReply fallback: ${err.message}`)
+          }
+        }
       }
       return
     }
@@ -88,7 +97,6 @@ class DiscordResponder {
 
     const cleanOriginal = originalText
       .replace(/\*.*(?:is autonomously executing|is thinking\.\.\.).*\*(\s*\(\d+s\))?/gi, '')
-      .replace(/^[•✓]\s+.*$/gm, '')
       .replace(THOUGHT_SCRUB_REGEX, '')
       .trim()
 

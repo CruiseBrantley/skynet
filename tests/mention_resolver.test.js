@@ -85,4 +85,68 @@ describe('MentionResolver', () => {
     const text2 = 'Hello @xayde'
     expect(mentionResolver.resolve(text2, guildId)).toBe('Hello <@103>')
   })
+
+  test('should not record or resolve the bot itself (skynet) to prevent self-mentions', () => {
+    mentionResolver.record('skynet', '558428214805135370', guildId)
+    mentionResolver.record('Skynet', '558428214805135370', guildId)
+    const text = 'Hello @skynet and @Skynet'
+    const resolved = mentionResolver.resolve(text, guildId)
+    expect(resolved).toBe('Hello @skynet and @Skynet')
+  })
+
+  test('should unresolve raw snowflake mentions to @usernames', () => {
+    mentionResolver.record('fireraven101', '196904506770849792', guildId)
+    mentionResolver.record('iceraven', '110192893502705664', guildId)
+
+    const text = 'Roster: <@196904506770849792> and <@!110192893502705664>'
+    const unresolved = mentionResolver.unresolve(text, guildId)
+    expect(unresolved).toBe('Roster: @fireraven101 and @iceraven')
+  })
+
+  test('should unresolve using client cache if available', () => {
+    const mockClient = {
+      users: {
+        cache: new Map([
+          ['12345', { username: 'cacheduser' }]
+        ])
+      }
+    }
+    const text = 'Hello <@12345>'
+    const unresolved = mentionResolver.unresolve(text, guildId, mockClient)
+    expect(unresolved).toBe('Hello @cacheduser')
+  })
+
+  test('should prefer displayName and globalName over raw username when unresolving', () => {
+    const mockClient = {
+      guilds: {
+        cache: new Map([
+          [guildId, {
+            members: {
+              cache: new Map([
+                ['142770163387727872', { displayName: 'realiztiq' }]
+              ])
+            }
+          }]
+        ])
+      },
+      users: {
+        cache: new Map([
+          ['142770163387727872', { username: 'candiiz.', globalName: 'realiztiq', displayName: 'realiztiq' }]
+        ])
+      }
+    }
+    const text = 'Can you help <@142770163387727872> update drivers?'
+    const unresolved = mentionResolver.unresolve(text, guildId, mockClient)
+    expect(unresolved).toBe('Can you help @realiztiq update drivers?')
+  })
+
+  test('should record and resolve all user identity aliases with recordUser', () => {
+    const user = { id: '999888', username: 'candiiz.', globalName: 'realiztiq' }
+    const member = { displayName: 'Realiztiq' }
+    mentionResolver.recordUser(user, member, guildId)
+
+    expect(mentionResolver.resolve('Hello @realiztiq', guildId)).toBe('Hello <@999888>')
+    expect(mentionResolver.resolve('Hello @candiiz', guildId)).toBe('Hello <@999888>')
+    expect(mentionResolver.resolve('Hello @candiiz.', guildId)).toBe('Hello <@999888>')
+  })
 })

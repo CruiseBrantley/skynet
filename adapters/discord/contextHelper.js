@@ -1,5 +1,7 @@
 const logger = require('../../logger')
 const { getReactions, addReaction, pruneCache } = require('./reactions')
+const { isStatusMessageId } = require('../../util/inFlightChannels')
+const { stripBotPrefix } = require('../../util/chat/constants')
 
 /**
  * Formats a collection of Discord messages into the role-based format Skynet expects.
@@ -21,20 +23,40 @@ async function formatMessagesForContext (messages, botId) {
     else if (elapsedMinutes < 1440) timeLabel = `${Math.floor(elapsedMinutes / 60)}h ago`
     else timeLabel = `${Math.floor(elapsedMinutes / 1440)}d ago`
 
+    if (typeof isStatusMessageId === 'function' && isStatusMessageId(m.id)) {
+      continue
+    }
+
     const role = m.author.id === botId ? 'assistant' : 'user'
-    const handle = `@${m.author.username}`
+    const displayName = m.member?.displayName || m.author.displayName || m.author.globalName || m.author.username
+    const handle = `@${displayName}`
+    const mentionResolver = require('../../util/MentionResolver')
+    if (role === 'user' && !m.author.bot && m.guildId) {
+      mentionResolver.recordUser(m.author, m.member, m.guildId)
+    }
     let content = (m.content || '').replace(new RegExp(`<@!?${botId}>`, 'g'), '').trim()
+    content = mentionResolver.unresolve(content, m.guildId, m.client)
+
+    const embedSummaries = (m.embeds && m.embeds.length > 0)
+      ? m.embeds.map(e => {
+        const parts = [e.title, e.description ? e.description.slice(0, 160).replace(/\s+/g, ' ') : null].filter(Boolean)
+        return parts.length ? `[Embed: ${parts.join(' — ')}]` : '[Embed]'
+      }).join(' ')
+      : ''
 
     if (role === 'assistant') {
-      content = content
+      content = stripBotPrefix(content, m.author.username || 'Skynet')
         .replace(/\*.*(?:is thinking\.\.\.|is autonomously executing).*\*(\s*\(\d+s\))?/gi, '')
-        .replace(/^[•✓]\s+.*$/gm, '')
         .trim()
 
       // If assistant message was purely a thinking or status placeholder, skip it
-      if (!content && (!m.attachments || m.attachments.size === 0)) {
+      if (!content && !embedSummaries && (!m.attachments || m.attachments.size === 0)) {
         continue
       }
+    }
+
+    if (embedSummaries) {
+      content = [content, embedSummaries].filter(Boolean).join(' ').trim()
     }
 
     if (m.attachments && m.attachments.size > 0) {
@@ -96,7 +118,8 @@ async function formatMessagesForContext (messages, botId) {
       }
     }
 
-    const messageContent = `[ID: ${m.id} | ${timeLabel}]${reactionsLabel} ${handle}${replyTag}: ${content}`
+    const authorHandle = role === 'assistant' ? '' : ` ${handle}`
+    const messageContent = `[ID: ${m.id} | ${timeLabel}]${reactionsLabel}${authorHandle}${replyTag}: ${content}`
     const lastMsg = formatted[formatted.length - 1]
     if (lastMsg && lastMsg.role === role) {
       lastMsg.content += '\n' + messageContent
@@ -118,7 +141,15 @@ async function fetchAndFormatContext (channel, botId, limit = 50, excludeId = nu
     if (excludeId) {
       filtered = filtered.filter(m => m.id !== excludeId)
     }
-    return await formatMessagesForContext(filtered, botId)
+    const formatted = await formatMessagesForContext(filtered, botId)
+    if (fetched && typeof fetched.values === 'function') {
+      Object.defineProperty(formatted, '_rawMessages', {
+        value: fetched,
+        enumerable: false,
+        configurable: true
+      })
+    }
+    return formatted
   } catch (err) {
     logger.warn(`Failed to fetch context for channel ${channel.id}: ${err.message}`)
     return []

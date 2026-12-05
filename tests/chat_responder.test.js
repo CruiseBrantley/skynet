@@ -22,13 +22,27 @@ describe('DiscordResponder', () => {
     }
   })
 
-  test('Deletes reply if AI is silent and no actions were taken', async () => {
+  test('Sends informative fallback reply if AI is silent and no actions were taken on interactive turn', async () => {
     await responder.sendFinalResponse({
       interaction: mockInteraction,
       replyContent: '',
       sharedState
     })
-    expect(mockInteraction.deleteReply).toHaveBeenCalled()
+    expect(mockInteraction.editReply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining('I encountered an error formulating a response')
+    }))
+  })
+
+  test('Preserves unicode bullet lists and sentences starting with bot name as a noun', async () => {
+    const replyWithBullets = 'Skynet is online:\n• First item\n• Second item'
+    await responder.sendFinalResponse({
+      interaction: mockInteraction,
+      replyContent: replyWithBullets,
+      sharedState
+    })
+    expect(mockInteraction.editReply).toHaveBeenCalledWith(expect.objectContaining({
+      content: 'Skynet is online:\n• First item\n• Second item'
+    }))
   })
 
   test('Reacts with ✅ if AI is silent but a background action happened', async () => {

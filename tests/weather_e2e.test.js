@@ -44,7 +44,10 @@ describe('Weather Search E2E Flow', () => {
   test('should execute full chain: AI -> web_search -> scrape -> AI Summary', async () => {
     // 1. AI decides to search
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: '<<<RUN_COMMAND: {"command": "web_search", "params": {"query": "weather Fayetteville AR"}}>>>' }
+      message: {
+        content: '',
+        tool_calls: [{ function: { name: 'web_search', arguments: { query: 'weather Fayetteville AR' } } }]
+      }
     })
 
     // 2. Wikipedia lookup returns summary

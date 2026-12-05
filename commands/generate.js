@@ -44,15 +44,15 @@ module.exports = {
         ))
     .addStringOption(option =>
       option.setName('model')
-        .setDescription('Model to use (default: Turbo)')
+        .setDescription('Model to use (default: Flux.2 Klein Fast)')
         .setRequired(false)
         .addChoices(
-          { name: 'Turbo (Fast / 8 Steps)', value: 'turbo' },
-          { name: 'Flux Dev (Quality / 30 Steps)', value: 'flux' }
+          { name: 'Flux.2 Klein (Fast / 4 Steps)', value: 'turbo' },
+          { name: 'Flux.2 Klein (Quality / 8 Steps)', value: 'flux' }
         ))
     .addIntegerOption(option =>
       option.setName('steps')
-        .setDescription('Number of inference steps (default: 8, Flux Dev specs: 50)')
+        .setDescription('Number of inference steps (default: 4 for Fast, 8 for Quality)')
         .setRequired(false)),
   async execute (interaction) {
     await interaction.deferReply()
@@ -74,12 +74,12 @@ module.exports = {
       const modelKey = interaction.options.getString('model') || 'turbo'
 
       let customModel = process.env.IMAGE_MODEL_DEFAULT
-      let defaultSteps = 8
+      let defaultSteps = 4
       let defaultCfg = 1.0
 
       if (modelKey === 'flux') {
-        customModel = process.env.IMAGE_MODEL_FLUX
-        defaultSteps = 30
+        customModel = process.env.IMAGE_MODEL_FLUX || process.env.IMAGE_MODEL_DEFAULT
+        defaultSteps = 8
         defaultCfg = 1.0
       }
 
@@ -89,6 +89,7 @@ module.exports = {
         try {
           const ollamaRes = await queryOllama('/api/generate', {
             prompt: `The user wants an image of: "${prompt}". Write a highly detailed, descriptive, comma-separated list of visual keywords, lighting, and photographic styles to create the best possible image prompt. Do not include any introductory or conversational text, just the raw image prompt.`,
+            think: false,
             options: { num_predict: 120 }
           })
 

@@ -13,6 +13,8 @@ const { handleInteractionComponent } = require('./interactions')
 const { addReaction, removeReaction } = require('./reactions')
 const { formatForEmbed } = require('../../util/discordFormatter')
 const { fetchAndFormatContext } = require('./contextHelper')
+const { stripBotPrefix } = require('../../util/chat/constants')
+const { markStatusMessage, clearStatusMessage } = require('../../util/inFlightChannels')
 const mentionResolver = require('../../util/MentionResolver')
 const botDelete = require('../../events/botDelete')
 const botUpdate = require('../../events/botUpdate')
@@ -218,10 +220,10 @@ class DiscordAdapter {
           this.processedMessages.delete(first)
         }
 
-        mentionResolver.record(message.author.username, message.author.id, message.guildId)
-        if (message.member?.nickname) mentionResolver.record(message.member.nickname, message.author.id, message.guildId)
-
         const botId = this.client.user?.id
+        if (!message.author.bot && (!botId || message.author.id !== botId)) {
+          mentionResolver.recordUser(message.author, message.member, message.guildId)
+        }
         const isDM = message.channel.type === ChannelType.DM || !message.guildId
         const isUserMention = Boolean(
           (botId && message.mentions?.has?.(botId, { ignoreEveryone: true, ignoreRoles: true })) ||
@@ -231,10 +233,10 @@ class DiscordAdapter {
           message.reference &&
           message.mentions?.repliedUser?.id === botId
         )
-        const botMember = message.guild?.members?.me || (botId && message.guild?.members?.cache?.get(botId))
+        const botName = (this.client?.user?.username || 'Skynet').toLowerCase()
         const isRoleMention = Boolean(
           botId && message.mentions?.roles?.size && (
-            message.mentions.roles.some(role => role.tags?.bot_id === botId || (botMember && botMember.roles?.cache?.has(role.id)))
+            message.mentions.roles.some(role => role.tags?.bot_id === botId || (botName && role.name && role.name.toLowerCase() === botName))
           )
         )
         const isMentioned = isUserMention || isReplyToBot || isRoleMention
@@ -273,6 +275,9 @@ class DiscordAdapter {
             const cleanup = () => {
               stopTyping()
               clearStatusInterval()
+              if (responseMessage?.id) {
+                clearStatusMessage(responseMessage.id)
+              }
             }
 
             const replyFunc = async (content) => {
@@ -282,6 +287,9 @@ class DiscordAdapter {
               return responseMessage
             }
             const editFunc = async (content) => {
+              if (responseMessage?.id) {
+                clearStatusMessage(responseMessage.id)
+              }
               const payload = typeof content === 'string' ? { content } : content
               if (responseMessage) {
                 return await responseMessage.edit(payload)
@@ -318,7 +326,7 @@ class DiscordAdapter {
             let cleanContent = (message.content || '').replace(new RegExp(`<@!?${botId}>`, 'g'), '')
             if (isRoleMention && message.mentions?.roles) {
               for (const [roleId, role] of message.mentions.roles) {
-                if (role.tags?.bot_id === botId || (botMember && botMember.roles?.cache?.has(roleId))) {
+                if (role.tags?.bot_id === botId || (botName && role.name && role.name.toLowerCase() === botName)) {
                   cleanContent = cleanContent.replace(new RegExp(`<@&${roleId}>`, 'g'), '')
                 }
               }
@@ -330,7 +338,7 @@ class DiscordAdapter {
             if (replyPrefix) {
               cleanContent = `${replyPrefix}${cleanContent}`
             }
-            const preFetchedHistory = await fetchAndFormatContext(message.channel, this.client.user.id, 20, message.id)
+            const preFetchedHistory = await fetchAndFormatContext(message.channel, this.client.user.id, 50, message.id)
 
             let buffer = ''
             let lastEdit = 0
@@ -360,7 +368,7 @@ class DiscordAdapter {
 
               try {
                 if (myGen !== gen) return
-                const visibleText = buffer
+                let visibleText = buffer
                   .replace(/<think[\s\S]*?(?:<\/think>|$)/gi, '')
                   .replace(/<thought[\s\S]*?(?:<\/thought>|$)/gi, '')
                   .replace(/<action[\s\S]*?(?:<\/action>|$)/gi, '')
@@ -369,6 +377,8 @@ class DiscordAdapter {
                   .replace(/<[a-zA-Z0-9_]*$/g, '')
                   .replace(/<<*$/g, '')
                   .trim()
+
+                visibleText = stripBotPrefix(visibleText, this.client?.user?.username || 'Skynet').trim()
 
                 if (!visibleText) return
 
@@ -403,9 +413,11 @@ class DiscordAdapter {
               const { createStatusHeartbeat } = require('../../util/chat/statusHeartbeat')
               const updateStatus = async (payload) => {
                 if (responseMessage) {
+                  if (responseMessage.id) markStatusMessage(responseMessage.id)
                   return await responseMessage.edit(payload)
                 } else {
                   responseMessage = await message.channel.send(payload)
+                  if (responseMessage?.id) markStatusMessage(responseMessage.id)
                   return responseMessage
                 }
               }
@@ -461,6 +473,15 @@ class DiscordAdapter {
               recentMessages: preFetchedHistory
             }
 
+            const { markChannelInFlight, clearChannelInFlight } = require('../../util/inFlightChannels')
+            markChannelInFlight(message.channel.id)
+            try {
+              const gatekeeper = require('../../util/System1Gatekeeper')
+              if (typeof gatekeeper.abortActiveEvaluations === 'function') {
+                gatekeeper.abortActiveEvaluations()
+              }
+            } catch (_) {}
+
             // Immediately show thinking status so the user gets instant visual confirmation
             await showStatusFunc(`${this.client.user?.username || 'Skynet'} is thinking...`).catch(() => {})
 
@@ -470,6 +491,7 @@ class DiscordAdapter {
               logger.error(`Discord mention error: ${err.stack || err.message}`)
               message.channel.send(`There was an error communicating with the ${process.env.BOT_NAME || 'Bot'} AI Core.`).catch(() => {})
             } finally {
+              clearChannelInFlight(message.channel.id)
               cleanup()
             }
           }

@@ -3,7 +3,7 @@ const logger = require('../../logger')
 
 module.exports = {
   name: 'http_request',
-  description: 'Executes an arbitrary HTTP request (REST API queries, webhooks, JSON endpoints, or external services). Returns status code, headers, and parsed response data.',
+  description: 'Executes an HTTP request to REST APIs, webhooks, or public JSON endpoints. PREFER this over web_search whenever a free, keyless public API provides cleaner structured data — e.g., weather/NWS alerts (https://wttr.in/<City,State>?format=j1, https://api.weather.gov, https://api.open-meteo.com), timezones (https://timeapi.io/api/time/current/zone?timeZone=...), currency/crypto (https://open.er-api.com/v6/latest/USD, https://api.coingecko.com/api/v3/simple/price), GitHub/npm (https://api.github.com, https://registry.npmjs.org), or Wikipedia/dictionary (https://en.wikipedia.org/api/rest_v1/page/summary/..., https://api.dictionaryapi.dev/api/v2/entries/en/...).',
   schema: {
     url: {
       type: 'string',
@@ -50,6 +50,9 @@ module.exports = {
     }
 
     const headers = { ...(params.headers || {}) }
+    if (!headers['User-Agent'] && !headers['user-agent']) {
+      headers['User-Agent'] = 'SkynetBot/1.0 (Discord Assistant)'
+    }
     if (typeof requestData === 'object' && requestData !== null && !headers['Content-Type'] && !headers['content-type']) {
       headers['Content-Type'] = 'application/json'
     }
@@ -68,12 +71,30 @@ module.exports = {
       })
 
       const durationMs = Date.now() - startTime
+      const isSuccess = response.status >= 200 && response.status < 400
+      let responseData = response.data
+      const MAX_RESPONSE_CHARS = 12000
+      if (typeof responseData === 'string' && responseData.length > MAX_RESPONSE_CHARS) {
+        responseData = responseData.slice(0, MAX_RESPONSE_CHARS) + '\n...(truncated)'
+      } else if (responseData && typeof responseData === 'object') {
+        try {
+          const serialized = JSON.stringify(responseData)
+          if (serialized.length > MAX_RESPONSE_CHARS) {
+            responseData = serialized.slice(0, MAX_RESPONSE_CHARS) + '...(truncated)'
+          }
+        } catch (_) {}
+      }
+      const compactHeaders = response.headers?.['content-type']
+        ? { 'content-type': response.headers['content-type'] }
+        : {}
+
       return {
-        success: response.status >= 200 && response.status < 400,
+        success: isSuccess,
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
-        data: response.data,
+        error: isSuccess ? undefined : `HTTP ${response.status} ${response.statusText || 'Error'}`.trim(),
+        headers: compactHeaders,
+        data: responseData,
         duration_ms: durationMs
       }
     } catch (err) {

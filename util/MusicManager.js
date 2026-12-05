@@ -1,4 +1,4 @@
-const { ComponentType, MessageFlags } = require('discord.js')
+const { ComponentType, EmbedBuilder, MessageFlags } = require('discord.js')
 const GuildQueue = require('./GuildQueue')
 const logger = require('../logger')
 const musicUI = require('./MusicUI')
@@ -13,6 +13,8 @@ class MusicManager {
     this.queues = new Map()
     /** @type {Map<string, { stageMessage: any, textChannel: any, updateTimer: NodeJS.Timeout|null, deleteTimer: NodeJS.Timeout|null }>} */
     this.uiStates = new Map()
+    /** @type {Set<string>} */
+    this._handledInteractions = new Set()
   }
 
   /**
@@ -153,9 +155,19 @@ class MusicManager {
      * Centralized button interaction handler for all music controls.
      */
   async handleInteraction (btn) {
+    if (btn.id) {
+      if (this._handledInteractions.has(btn.id)) return
+      this._handledInteractions.add(btn.id)
+      const timer = setTimeout(() => this._handledInteractions.delete(btn.id), 10000)
+      if (timer.unref) timer.unref()
+    }
+
     const guildId = btn.guildId
     const queue = this.getQueue(guildId)
-    if (!queue) return
+    if (!queue) {
+      await this._handleStaleInteraction(btn)
+      return
+    }
 
     try {
       if (btn.customId === 'music_pause') {
@@ -200,8 +212,8 @@ class MusicManager {
             state.showLyrics = false
           } else {
             state.showLyrics = true
-            // Fetch if not already present
-            if (!state.lyrics && queue.currentTrack) {
+            // Fetch if not already present (or retry if previous lookup failed)
+            if ((!state.lyrics || state.lyrics.startsWith('⚠️')) && queue.currentTrack) {
               const lyricsService = require('./LyricsService')
               state.lyrics = await lyricsService.fetchLyrics(
                 queue.currentTrack.title,
@@ -247,6 +259,55 @@ class MusicManager {
   }
 
   /**
+     * Handle button clicks on existing music messages after a restart or ended queue.
+     * Supports Lyrics lookup from the message's embeds and acknowledges other buttons cleanly.
+     */
+  async _handleStaleInteraction (btn) {
+    try {
+      if (btn.customId === 'music_lyrics' && btn.message?.embeds?.length) {
+        const embeds = btn.message.embeds
+        const existingLyricsIdx = embeds.findIndex(e => e.title?.startsWith('📜 Lyrics:'))
+        if (existingLyricsIdx !== -1) {
+          await btn.deferUpdate().catch(() => {})
+          const nextEmbeds = embeds.filter((_, idx) => idx !== existingLyricsIdx)
+          await btn.message.edit({ embeds: nextEmbeds }).catch(() => {})
+          return
+        }
+
+        const playerEmbed = embeds.find(e => e.title && !e.title.startsWith('📜'))
+        if (playerEmbed?.title) {
+          await btn.deferUpdate().catch(() => {})
+          const channelField = playerEmbed.fields?.find(f => f.name?.includes('Channel'))
+          const lyricsService = require('./LyricsService')
+          const lyrics = await lyricsService.fetchLyrics(playerEmbed.title, channelField?.value || null)
+          const body = lyrics || '⚠️ No lyrics found for this track.'
+          let desc = body
+          if (desc.length > 4000) {
+            const breakIdx = desc.lastIndexOf('\n', 3950)
+            desc = desc.substring(0, breakIdx > 0 ? breakIdx : 3950) + '\n...'
+          }
+          const lyricsEmbed = new EmbedBuilder()
+            .setColor(playerEmbed.color || 0x5865F2)
+            .setTitle(`📜 Lyrics: ${playerEmbed.title}`)
+            .setDescription(desc)
+
+          await btn.message.edit({ embeds: [...embeds, lyricsEmbed] }).catch(() => {})
+          return
+        }
+      }
+
+      if (!btn.replied && !btn.deferred) {
+        await btn.reply({
+          content: '⚠️ No active music session (the queue ended or Skynet restarted). Use `/play` to start music.',
+          flags: [MessageFlags.Ephemeral]
+        }).catch(() => {})
+      }
+    } catch (err) {
+      logger.error(`Stale music interaction error: ${err.message}`)
+    }
+  }
+
+  /**
      * Internal: Attach a collector to a music message.
      */
   _attachControlCollector (message, guildId) {
@@ -270,6 +331,7 @@ class MusicManager {
   startUIUpdate (guildId, stageMessage, textChannel) {
     this.stopUIUpdate(guildId, false)
 
+    const queue = this.getQueue(guildId)
     const state = {
       stageMessage,
       textChannel,
@@ -277,10 +339,9 @@ class MusicManager {
       deleteTimer: null,
       lyrics: null,
       showLyrics: false,
+      trackUrl: queue?.currentTrack?.url || null,
       createdAt: Date.now()
     }
-
-    const queue = this.getQueue(guildId)
     const dispatchedThumb = musicUI.normalizeThumbnail(queue?.currentTrack?.thumbnail)
     logger.info(`Starting UI ticker for guild ${guildId}. Dispatched Thumbnail: ${dispatchedThumb || 'None'}`)
 
@@ -290,6 +351,26 @@ class MusicManager {
     this.uiStates.set(guildId, state)
     // Start the recursive update loop
     this._runUIUpdate(guildId)
+    // Warm-fetch lyrics in the background so the Lyrics button opens instantly
+    this._prefetchLyrics(guildId, queue?.currentTrack)
+  }
+
+  /**
+     * Background-fetch and cache lyrics for the active track without blocking playback.
+     */
+  _prefetchLyrics (guildId, track) {
+    if (!track?.title) return
+    try {
+      const lyricsService = require('./LyricsService')
+      lyricsService.fetchLyrics(track.title, track.channel)
+        .then(lyrics => {
+          const state = this.uiStates.get(guildId)
+          if (state && !state.lyrics && lyrics) {
+            state.lyrics = lyrics
+          }
+        })
+        .catch(() => {})
+    } catch (_) {}
   }
 
   /**
@@ -378,6 +459,13 @@ class MusicManager {
       if (!existingState.stageMessage) return
 
       // Still update the track info in the existing message if it exists
+      const isSameTrack = existingState.trackUrl && track?.url && existingState.trackUrl === track.url
+      if (!isSameTrack) {
+        existingState.lyrics = null
+        existingState.showLyrics = false
+        existingState.trackUrl = track?.url || null
+        this._prefetchLyrics(guildId, track)
+      }
       const queue = this.getQueue(guildId)
       const displayState = musicUI.buildFullDisplayState(
         track,
@@ -385,7 +473,8 @@ class MusicManager {
         0,
         queue.isPaused(),
         queue.autoplay,
-        { volume: queue.volume, bitrate: queue.bitrate }
+        { volume: queue.volume, bitrate: queue.bitrate },
+        existingState.showLyrics ? existingState.lyrics : null
       )
       await existingState.stageMessage.edit(displayState).catch(() => {})
       return

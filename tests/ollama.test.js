@@ -101,7 +101,7 @@ describe('Ollama Fallback Hierarchy', () => {
     expect(result.message.content).toBe('from-3.6-flash')
     expect(axios.post).toHaveBeenCalledTimes(2)
     expect(axios.post.mock.calls[0][0]).toContain('gemini-3.8-flash')
-    expect(axios.post.mock.calls[1][0]).toContain('gemini-3.6-flash')
+    expect(axios.post.mock.calls[1][0]).toContain('gemini-3.7-flash')
   })
 
   test('should failover to Level 3 (Local Mac Mini) with keep_alive 2m when Gemini fails across all candidate models', async () => {

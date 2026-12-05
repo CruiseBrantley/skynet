@@ -157,7 +157,7 @@ class MalClient {
     }
   }
 
-  async getValidToken () {
+  async getValidToken (forceRefresh = false) {
     const auth = this._readAuth()
     if (!auth.access_token && !auth.refresh_token) {
       throw new Error('MalClient is not authenticated. Please visit the MAL login link.')
@@ -166,7 +166,7 @@ class MalClient {
     const now = Date.now()
     const isExpired = auth.expires_at ? (now >= auth.expires_at - 300_000) : false
 
-    if (!isExpired && auth.access_token) {
+    if (!forceRefresh && !isExpired && auth.access_token) {
       return auth.access_token
     }
 
@@ -199,6 +199,20 @@ class MalClient {
 
     logger.info('MalClient: Token refreshed successfully.')
     return tokenData.access_token
+  }
+
+  async _authedRequest (requestFn) {
+    let token = await this.getValidToken()
+    try {
+      return await requestFn(token)
+    } catch (err) {
+      if (err.response?.status === 401 && this._readAuth().refresh_token) {
+        logger.info('MalClient: Received 401 Unauthorized. Forcing token refresh and retrying...')
+        token = await this.getValidToken(true)
+        return await requestFn(token)
+      }
+      throw err
+    }
   }
 
   async searchAnime (query) {
@@ -277,8 +291,6 @@ class MalClient {
   }
 
   async addAnime (animeIdOrTitle, options = {}) {
-    const token = await this.getValidToken()
-
     let animeId = typeof animeIdOrTitle === 'number' ? animeIdOrTitle : parseInt(animeIdOrTitle, 10)
     let animeInfo = null
 
@@ -299,16 +311,18 @@ class MalClient {
       params.append('num_watched_episodes', String(options.num_watched_episodes))
     }
 
-    const res = await axios.put(
-      `${MAL_API_BASE}/anime/${animeId}/my_list_status`,
-      params.toString(),
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        timeout: 10000
-      }
+    const res = await this._authedRequest(token =>
+      axios.put(
+        `${MAL_API_BASE}/anime/${animeId}/my_list_status`,
+        params.toString(),
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          timeout: 10000
+        }
+      )
     )
 
     logger.info(`MalClient: Added/updated anime ID ${animeId} on MAL list (status: ${status}).`)
@@ -324,8 +338,6 @@ class MalClient {
   }
 
   async removeAnime (animeIdOrTitle) {
-    const token = await this.getValidToken()
-
     let animeId = typeof animeIdOrTitle === 'number' ? animeIdOrTitle : parseInt(animeIdOrTitle, 10)
     let animeInfo = null
 
@@ -337,14 +349,16 @@ class MalClient {
       animeId = animeInfo.id
     }
 
-    await axios.delete(
-      `${MAL_API_BASE}/anime/${animeId}/my_list_status`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`
-        },
-        timeout: 10000
-      }
+    await this._authedRequest(token =>
+      axios.delete(
+        `${MAL_API_BASE}/anime/${animeId}/my_list_status`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`
+          },
+          timeout: 10000
+        }
+      )
     )
 
     logger.info(`MalClient: Removed anime ID ${animeId} from MAL list.`)
@@ -360,16 +374,17 @@ class MalClient {
 
     if (this.isAuthenticated()) {
       try {
-        const token = await this.getValidToken()
-        const res = await axios.get(`${MAL_API_BASE}/users/@me/animelist`, {
-          headers: { Authorization: `Bearer ${token}` },
-          params: {
-            status,
-            limit: 500,
-            fields: 'list_status,num_episodes,status,start_season,alternative_titles,media_type'
-          },
-          timeout: 15000
-        })
+        const res = await this._authedRequest(token =>
+          axios.get(`${MAL_API_BASE}/users/@me/animelist`, {
+            headers: { Authorization: `Bearer ${token}` },
+            params: {
+              status,
+              limit: 500,
+              fields: 'list_status,num_episodes,status,start_season,alternative_titles,media_type'
+            },
+            timeout: 15000
+          })
+        )
 
         const items = (res.data?.data || []).map(entry => {
           const nodeStatus = entry.node?.status

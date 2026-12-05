@@ -6,6 +6,7 @@ const express = require('express')
 const getURL = require('./ngrok')
 const fs = require('fs')
 const path = require('path')
+const { stripBotPrefix } = require('../util/chat/constants')
 
 const server = express()
 const port = process.env.TWITCH_LISTEN_PORT
@@ -556,10 +557,14 @@ function setupServer (coreOrBot, database) {
       const channelHistory = {
         messages: [
           { role: 'system', content: getBasePrompt(promptOptions) },
-          ...storedHistory.map(m => ({
-            role: m.role || 'user',
-            content: m.author ? `@${m.author}: ${m.content}` : m.content
-          })),
+          ...storedHistory.map(m => {
+            const isAssistant = m.role === 'assistant'
+            const clean = isAssistant ? stripBotPrefix(m.content, 'Skynet').trim() : m.content
+            return {
+              role: m.role || 'user',
+              content: isAssistant ? clean : (m.author ? `@${m.author}: ${clean}` : clean)
+            }
+          }),
           { role: 'user', content: `@${authorName}: ${message}` }
         ]
       }

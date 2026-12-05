@@ -40,6 +40,28 @@ describe('Regression Hardening: Boilerplate & Limits', () => {
       expect(mockInteraction.deleteReply).toHaveBeenCalled()
       expect(mockInteraction.editReply).not.toHaveBeenCalled()
     })
+
+    test('scrubs leading @Skynet: or @skynet handle prefix from message start', async () => {
+      const cases = [
+        ['@Skynet: Hello there!', 'Hello there!'],
+        ['@skynet Hello there!', 'Hello there!'],
+        ['<@558428214805135370>: Hello there!', 'Hello there!'],
+        ['[ID: 1500934522965889025 | just now] @Skynet: Hello there!', 'Hello there!']
+      ]
+
+      for (const [input, expected] of cases) {
+        mockInteraction.editReply.mockClear()
+        const testState = {
+          primaryResponseUsed: false,
+          primaryContent: null,
+          visualActionExecuted: false
+        }
+        await responder.sendFinalResponse({ interaction: mockInteraction, replyContent: input, sharedState: testState })
+        expect(mockInteraction.editReply).toHaveBeenCalledWith(expect.objectContaining({
+          content: expected
+        }))
+      }
+    })
   })
 
   describe('DiscordResponder: 2000-character Splitting', () => {

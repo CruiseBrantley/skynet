@@ -119,6 +119,57 @@ class YouTubeMetadata {
   }
 
   /**
+     * Use System 1 (nimble) to pick the exact official original track from candidates,
+     * avoiding covers, instrumentals, karaoke, slowed/nightcore, or random re-uploads.
+     */
+  async selectBestTrack (query, candidates) {
+    if (!candidates || candidates.length === 0) return null
+    if (candidates.length === 1) return candidates[0]
+
+    try {
+      const gatekeeper = require('./System1Gatekeeper')
+      const state = `Requested song: "${query}"\n\nCandidate YouTube results:\n` +
+        candidates.map((c, i) => `[${i}] Title: ${c.title} | Channel: ${c.channel || 'Unknown'}`).join('\n')
+
+      const criteria = {}
+      candidates.forEach((c, i) => {
+        criteria[String(i)] = `Candidate ${i} ("${c.title}" by ${c.channel || 'Unknown'}) is the best match for the exact original song requested.`
+      })
+
+      const res = await gatekeeper.client.systemOne({
+        state,
+        timeout: 15000,
+        questions: {
+          best: {
+            type: 'choice',
+            instructions: 'Which candidate is the exact original official version of the requested song (preferring official artist/Topic/VEVO channels and avoiding covers, instrumentals, karaoke, alternate versions, or random re-uploads unless explicitly requested)?',
+            criteria
+          }
+        }
+      })
+
+      const choiceIdx = parseInt(res?.answers?.best?.choice, 10)
+      if (!Number.isNaN(choiceIdx) && candidates[choiceIdx]) {
+        logger.info(`System1 track selector picked [${choiceIdx}] "${candidates[choiceIdx].title}" (${candidates[choiceIdx].channel}) for "${query}"`)
+        return candidates[choiceIdx]
+      }
+    } catch (err) {
+      logger.warn(`System1 track selection failed, using top result: ${err.message}`)
+    }
+
+    return candidates[0]
+  }
+
+  /**
+     * Search YouTube and use System 1 to select the exact best matching track.
+     */
+  async searchBest (query, maxResults = 5) {
+    const results = await this.search(query, maxResults)
+    if (!results || results.length === 0) return null
+    return await this.selectBestTrack(query, results)
+  }
+
+  /**
      * Expand a YouTube playlist URL into a list of track objects.
      */
   async expandPlaylist (url) {
@@ -245,29 +296,33 @@ class YouTubeMetadata {
     // Deep context for deduplication and full history awareness in the LLM
     const pastTracks = historyTracks.slice(0, -1)
 
-    // Pre-calculate deduplication tokens for all tracks in history
-    const noiseWords = new Set(['official', 'video', 'audio', 'lyrics', 'lyric', 'hd', 'hq', 'remastered', 'remix', 'ft', 'feat', 'feature', 'featuring', 'movie', 'soundtrack', 'ost', 'theme', '4k', 'mv', 'music', 'live', 'concert', 'performance', 'version', 'extended', 'edit'])
-    const pastTokenSets = historyTracks.map(t => {
-      const clean = t.title.toLowerCase().replace(/[^\w\s]/gi, ' ').replace(/\s+/g, ' ')
-      return new Set(clean.split(' ').filter(w => w.length >= 2 && !noiseWords.has(w)))
-    })
-
-    // 2. High-Efficiency Semantic Deduplication against deep history
-    const isNotDuplicate = (r) => {
-      const clean = r.title.toLowerCase().replace(/[^\w\s]/gi, ' ').replace(/\s+/g, ' ')
-      const rTokens = clean.split(' ').filter(w => w.length >= 2 && !noiseWords.has(w))
-      if (rTokens.length === 0) return true
-
-      const rSet = new Set(rTokens)
-      return !pastTokenSets.some(pastSet => {
-        if (pastSet.size === 0) return false
-        let overlap = 0
-        for (const word of rSet) {
-          if (pastSet.has(word)) overlap++
-        }
-        const threshold = Math.max(2, rSet.size * 0.5)
-        return overlap >= threshold
-      })
+    // System 1 semantic check: reject duplicates and covers/instrumentals/karaoke
+    const isValidRecommendation = async (candidate) => {
+      try {
+        const gatekeeper = require('./System1Gatekeeper')
+        const recentTitles = historyTracks.slice(-15).map(t => `- ${t.title} (${t.channel || 'Unknown'})`).join('\n')
+        const state = `[RECENTLY PLAYED TRACKS]:\n${recentTitles}\n\n[CANDIDATE TRACK]:\nTitle: ${candidate.title}\nChannel: ${candidate.channel || 'Unknown'}`
+        const res = await gatekeeper.client.systemOne({
+          state,
+          timeout: 10000,
+          questions: {
+            is_duplicate: {
+              type: 'noul',
+              instructions: 'The candidate track is the same song (including lyrics, official video, live, or remaster uploads of the same song) as one already in the recently played tracks.'
+            },
+            is_unwanted_variant: {
+              type: 'noul',
+              instructions: 'The candidate track is a cover, karaoke, instrumental, nightcore, or slowed/reverb version rather than the original artist recording.'
+            }
+          }
+        })
+        const dupProb = res?.answers?.is_duplicate?.noul ?? 0
+        const varProb = res?.answers?.is_unwanted_variant?.noul ?? 0
+        return dupProb < 0.7 && varProb < 0.7
+      } catch (_) {
+        const candLower = candidate.title.toLowerCase().trim()
+        return !historyTracks.some(t => t.title.toLowerCase().trim() === candLower)
+      }
     }
 
     try {
@@ -298,6 +353,7 @@ CRITICAL INSTRUCTIONS:
         const dynamicTemp = Math.min(1.2, 0.7 + (historyTracks.length * 0.02))
         const result = await queryOllama('/api/generate', {
           prompt,
+          think: false,
           options: { temperature: dynamicTemp, seed }
         })
         const rawResponse = result?.response || ''
@@ -310,25 +366,32 @@ CRITICAL INSTRUCTIONS:
 
       const finalRecommendations = []
 
-      // Process each suggestion and aggregate unique results
-      for (const suggestion of aiSuggestions.slice(0, 5)) {
-        const results = await this.search(`${suggestion} official audio`, 3)
+      // Process all suggestions concurrently and aggregate unique results
+      const resolvedCandidates = await Promise.all(
+        aiSuggestions.slice(0, 5).map(async (suggestion) => {
+          try {
+            const results = await this.search(`${suggestion} official audio`, 3)
+            const unplayed = results.filter(r => {
+              const vidId = this.extractVideoId(r.url)
+              return vidId && !sessionHistory.has(vidId)
+            })
+            if (unplayed.length === 0) return null
 
-        // 1. Filter out videos that we have already played in this session
-        const unplayed = results.filter(r => {
-          const vidId = this.extractVideoId(r.url)
-          return vidId && !sessionHistory.has(vidId)
-        })
+            const candidate = await this.selectBestTrack(suggestion, unplayed)
+            if (!candidate) return null
 
-        const distinctUnplayed = unplayed.filter(isNotDuplicate)
-
-        if (distinctUnplayed.length > 0) {
-          // Avoid adding the same video ID twice if multiple AI suggestions lead to the same result
-          const candidate = distinctUnplayed[0]
-          const candId = this.extractVideoId(candidate.url)
-          if (!finalRecommendations.some(ext => this.extractVideoId(ext.url) === candId)) {
-            finalRecommendations.push(candidate)
+            return (await isValidRecommendation(candidate)) ? candidate : null
+          } catch (_) {
+            return null
           }
+        })
+      )
+
+      for (const candidate of resolvedCandidates) {
+        if (!candidate) continue
+        const candId = this.extractVideoId(candidate.url)
+        if (!finalRecommendations.some(ext => this.extractVideoId(ext.url) === candId)) {
+          finalRecommendations.push(candidate)
         }
       }
 
@@ -336,12 +399,12 @@ CRITICAL INSTRUCTIONS:
       if (finalRecommendations.length === 0) {
         logger.info('Autoplay: No unique matches found for suggestions. Using broad fallback search.')
         const fallbackResults = await this.search(`related to ${currentTrack.title} ${currentTrack.channel}`, 10)
-        const absoluteUnplayed = fallbackResults.filter(r => {
+        for (const r of fallbackResults) {
           const vidId = this.extractVideoId(r.url)
-          return vidId && !sessionHistory.has(vidId) && isNotDuplicate(r)
-        })
-        if (absoluteUnplayed.length > 0) {
-          finalRecommendations.push(absoluteUnplayed[0])
+          if (vidId && !sessionHistory.has(vidId) && await isValidRecommendation(r)) {
+            finalRecommendations.push(r)
+            break
+          }
         }
       }
 

@@ -3,35 +3,50 @@ const logger = require('../../logger')
 
 module.exports = {
   name: 'recall',
-  description: 'Retrieves memories, rules, or user preferences from persistent long-term memory by key or prefix. If key is omitted, lists all active memories in scope.',
+  description: 'Retrieves memories, rules, or user preferences from persistent long-term memory by exact key, prefix, or natural-language semantic query (e.g. "Japan trip", "gaming schedule"). If key is omitted, lists all active memories in scope.',
   schema: {
     key: {
       type: 'string',
-      description: 'The memory key to look up (e.g. "user.cruise.preference") or prefix (e.g. "user.cruise"). Optional: leave empty to list all memories.'
+      description: 'The memory key (e.g. "user.cruise.preference"), prefix (e.g. "user.cruise"), or natural-language search query (e.g. "Osaka travel plans"). Optional: leave empty to list all memories.'
+    },
+    guildId: {
+      type: 'string',
+      description: 'Optional Snowflake guild ID to scope server memories to. Use "all" to search across all guilds (e.g. when reviewing server configs in DM).'
     }
   },
   execute: async (bot, channel, params = {}, context = {}) => {
     const key = (params.key || '').trim()
-    const guildId = context.guildId || channel?.guild?.id || channel?.guildId || null
+    const isOwner = (context.userId === process.env.OWNER_ID || context.user?.id === process.env.OWNER_ID)
+    const isDM = !channel?.guild && (context.channelId === 'dm' || !context.guildId)
+    const effectiveGuildId = params.guildId || context.guildId || channel?.guild?.id || channel?.guildId || (isDM && isOwner ? 'all' : null)
 
     try {
       if (key) {
-        const directValue = agentMemory.get(key, guildId)
+        let directValue = agentMemory.get(key, effectiveGuildId)
+        if ((directValue === null || directValue === undefined) && (effectiveGuildId === null || isOwner)) {
+          directValue = agentMemory.get(key, 'all')
+        }
+
         if (directValue !== null && directValue !== undefined) {
+          const entry = agentMemory.getEntry ? agentMemory.getEntry(key) : null
+          const entryGuild = entry?.guildId || 'global'
           return {
             success: true,
             key,
             value: directValue,
+            guildId: entryGuild,
+            ttlDays: entry ? entry.ttlDays : undefined,
             message: `Memory found: "${key}" = "${directValue}"`
           }
         }
 
         // Search for prefix or substring matches in active memories
-        const allMemories = Object.entries(agentMemory.getAll(guildId)).map(([k, v]) => ({
+        const allMemories = Object.entries(agentMemory.getAll(effectiveGuildId)).map(([k, v]) => ({
           key: k,
           value: v.value,
           updatedAt: v.updatedAt,
-          ttlDays: v.ttlDays
+          ttlDays: v.ttlDays,
+          guildId: v.guildId || 'global'
         }))
         const matching = allMemories.filter(m => m.key.toLowerCase().includes(key.toLowerCase()))
 
@@ -45,6 +60,33 @@ module.exports = {
           }
         }
 
+        // Semantic vector fallback for natural-language queries across keys & values
+        if (typeof agentMemory.semanticSearch === 'function') {
+          const channelId = context.channelId || channel?.id || null
+          const semanticHits = await agentMemory.semanticSearch(key, effectiveGuildId, {
+            channelId,
+            topK: 5,
+            minScore: 0.40
+          }).catch(() => [])
+
+          if (semanticHits.length > 0) {
+            return {
+              success: true,
+              query: key,
+              semantic: true,
+              count: semanticHits.length,
+              matches: semanticHits.map(h => ({
+                key: h.key,
+                value: h.value,
+                similarity: Number(h.score.toFixed(3)),
+                guildId: h.entry?.guildId || 'global',
+                ttlDays: h.entry?.ttlDays
+              })),
+              message: `Found ${semanticHits.length} semantically related memories for "${key}".`
+            }
+          }
+        }
+
         return {
           success: false,
           key,
@@ -53,11 +95,12 @@ module.exports = {
       }
 
       // No key provided — return list of active memories
-      const memories = Object.entries(agentMemory.getAll(guildId)).map(([k, v]) => ({
+      const memories = Object.entries(agentMemory.getAll(effectiveGuildId)).map(([k, v]) => ({
         key: k,
         value: v.value,
         updatedAt: v.updatedAt,
-        ttlDays: v.ttlDays
+        ttlDays: v.ttlDays,
+        guildId: v.guildId || 'global'
       }))
       return {
         success: true,

@@ -42,7 +42,7 @@ module.exports = {
     },
     data: {
       type: 'object',
-      description: 'Configuration object for add or update. Allowed fields: name, key, appId, installDir, processName, executable, guildId, queryPort, logCommand.'
+      description: 'Configuration object for add or update. Allowed fields: name, key, appId, installDir, processName, executable, guildId, queryPort, gamePort, host, publicIp, password, instructions, logCommand.'
     }
   },
   execute: async (bot, channel, params = {}, context = {}) => {
@@ -87,6 +87,11 @@ module.exports = {
         executable: data.executable || '',
         guildId: data.guildId || '111277280432508928',
         queryPort: parseInt(data.queryPort) || 27015,
+        gamePort: data.gamePort ? parseInt(data.gamePort) : undefined,
+        host: data.host || undefined,
+        publicIp: data.publicIp || undefined,
+        password: data.password || undefined,
+        instructions: data.instructions || undefined,
         logCommand: data.logCommand || ''
       }
 
@@ -117,6 +122,11 @@ module.exports = {
       if (data.executable !== undefined) existing.executable = data.executable
       if (data.guildId !== undefined) existing.guildId = data.guildId
       if (data.queryPort !== undefined) existing.queryPort = parseInt(data.queryPort) || existing.queryPort
+      if (data.gamePort !== undefined) existing.gamePort = parseInt(data.gamePort) || existing.gamePort
+      if (data.host !== undefined) existing.host = data.host
+      if (data.publicIp !== undefined) existing.publicIp = data.publicIp
+      if (data.password !== undefined) existing.password = data.password
+      if (data.instructions !== undefined) existing.instructions = data.instructions
       if (data.logCommand !== undefined) existing.logCommand = data.logCommand
 
       apps[index] = existing

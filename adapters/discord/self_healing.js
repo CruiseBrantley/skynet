@@ -120,12 +120,17 @@ class SelfHealingEngine {
 
     let sent = false
 
-    if (interaction && interaction.user?.id === ownerId && interaction.channel?.send) {
+    const isOwnerDM = interaction &&
+      interaction.user?.id === ownerId &&
+      !interaction.guildId &&
+      interaction.channel?.send
+
+    if (isOwnerDM) {
       try {
         await interaction.channel.send({ embeds: [embed], components: [row] })
         sent = true
       } catch (e) {
-        logger.warn(`SelfHealingEngine: Could not send approval card to interaction channel: ${e.message}`)
+        logger.warn(`SelfHealingEngine: Could not send approval card to owner DM channel: ${e.message}`)
       }
     }
 
@@ -147,6 +152,10 @@ class SelfHealingEngine {
   // ─── Proposing Repairs ─────────────────────────────────────────────────────
 
   async proposeActionFix ({ actionName, description, schema, code, error, params = {}, interaction, client, autoApply = false }) {
+    if (this.actionExecutor?.isBuiltInAction?.(actionName)) {
+      logger.info(`SelfHealingEngine: Skipping repair proposal for protected built-in action "${actionName}".`)
+      return false
+    }
     logger.info(`SelfHealingEngine: Formulating repair proposal for action "${actionName}"...`)
 
     const errorMessage = error?.message || String(error || 'Unknown runtime error')
@@ -444,6 +453,128 @@ Expected JSON Schema:
     this._saveProposals()
     logger.info(`SelfHealingEngine: Rejected repair proposal "${proposalId}" for ${proposal.name}`)
     return { success: true, name: proposal.name }
+  }
+
+  // ─── Interaction Handlers ───────────────────────────────────────────────────
+
+  async handleButton (interaction) {
+    const customId = interaction.customId || ''
+    const isApprove = customId.startsWith('repair_approve_')
+    const isReject = customId.startsWith('repair_reject_')
+
+    if (!isApprove && !isReject) return false
+
+    const proposalId = isApprove
+      ? customId.replace('repair_approve_', '')
+      : customId.replace('repair_reject_', '')
+
+    const ownerId = process.env.OWNER_ID
+    if (ownerId && interaction.user?.id !== ownerId) {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: '❌ Unauthorized: Only the bot owner can approve or reject code repairs.',
+          ephemeral: true
+        }).catch(() => {})
+      }
+      return true
+    }
+
+    const proposal = this.pendingProposals.get(proposalId)
+    if (!proposal) {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: '⚠️ This repair proposal has expired or already been processed.',
+          ephemeral: true
+        }).catch(() => {})
+      }
+      return true
+    }
+
+    if (isApprove) {
+      const result = await this.applyPendingRepair(proposalId, interaction.user.id, interaction.client)
+      if (!result.success) {
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({
+            content: `❌ Failed to apply repair: ${result.error}`,
+            ephemeral: true
+          }).catch(() => {})
+        }
+        return true
+      }
+
+      if (interaction.message) {
+        const firstEmbed = interaction.message.embeds?.[0]
+        const updatedEmbed = firstEmbed
+          ? EmbedBuilder.from(firstEmbed)
+            .setColor(0x2ECC71)
+            .setTitle(`✅ Auto-Repair Applied: ${proposal.targetType === 'slash' ? `/${proposal.name}` : proposal.name}`)
+            .addFields({ name: 'Status', value: `Approved by <@${interaction.user.id}> and applied successfully.` })
+          : new EmbedBuilder().setTitle('Auto-Repair Applied').setColor(0x2ECC71)
+
+        const disabledRow = interaction.message.components?.[0]
+          ? ActionRowBuilder.from(interaction.message.components[0])
+          : null
+        if (disabledRow) {
+          disabledRow.components.forEach(comp => comp.setDisabled(true))
+        }
+
+        await interaction.update({
+          embeds: [updatedEmbed],
+          components: disabledRow ? [disabledRow] : []
+        }).catch(async () => {
+          if (!interaction.replied && !interaction.deferred) {
+            await interaction.reply({ content: `✅ Repair applied successfully for ${proposal.name}.`, ephemeral: true }).catch(() => {})
+          }
+        })
+      } else if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ content: `✅ Repair applied successfully for ${proposal.name}.`, ephemeral: true }).catch(() => {})
+      }
+      return true
+    }
+
+    if (isReject) {
+      const result = await this.rejectPendingRepair(proposalId, interaction.user.id)
+      if (!result.success) {
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({
+            content: `❌ Failed to reject repair: ${result.error}`,
+            ephemeral: true
+          }).catch(() => {})
+        }
+        return true
+      }
+
+      if (interaction.message) {
+        const firstEmbed = interaction.message.embeds?.[0]
+        const updatedEmbed = firstEmbed
+          ? EmbedBuilder.from(firstEmbed)
+            .setColor(0xE74C3C)
+            .setTitle(`❌ Auto-Repair Rejected: ${proposal.targetType === 'slash' ? `/${proposal.name}` : proposal.name}`)
+            .addFields({ name: 'Status', value: `Rejected by <@${interaction.user.id}>.` })
+          : new EmbedBuilder().setTitle('Auto-Repair Rejected').setColor(0xE74C3C)
+
+        const disabledRow = interaction.message.components?.[0]
+          ? ActionRowBuilder.from(interaction.message.components[0])
+          : null
+        if (disabledRow) {
+          disabledRow.components.forEach(comp => comp.setDisabled(true))
+        }
+
+        await interaction.update({
+          embeds: [updatedEmbed],
+          components: disabledRow ? [disabledRow] : []
+        }).catch(async () => {
+          if (!interaction.replied && !interaction.deferred) {
+            await interaction.reply({ content: `❌ Repair rejected for ${proposal.name}.`, ephemeral: true }).catch(() => {})
+          }
+        })
+      } else if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ content: `❌ Repair rejected for ${proposal.name}.`, ephemeral: true }).catch(() => {})
+      }
+      return true
+    }
+
+    return true
   }
 
   // ─── Rollback ───────────────────────────────────────────────────────────────

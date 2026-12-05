@@ -8,6 +8,14 @@ jest.mock('../util/ollama', () => ({
   queryLocalOrRemote: jest.fn().mockRejectedValue(new Error('llm offline'))
 }))
 
+jest.mock('../util/System1Gatekeeper', () => ({
+  client: {
+    systemOne: jest.fn()
+  }
+}))
+
+const gatekeeper = require('../util/System1Gatekeeper')
+
 describe('YouTubeMetadata', () => {
   describe('extractVideoId', () => {
     test('extracts from standard URL', () => {
@@ -116,6 +124,17 @@ describe('YouTubeMetadata', () => {
 
   describe('getRecommendation fallback and filtering', () => {
     beforeEach(() => {
+      jest.clearAllMocks()
+      gatekeeper.client.systemOne.mockImplementation(async ({ state }) => {
+        const isDuplicate = state.includes('Artist - Song (Official Music Video)') &&
+          (state.includes('Artist - Song (Official Video)') || state.includes('Artist - Song (Lyric Video)'))
+        return {
+          answers: {
+            is_duplicate: { noul: isDuplicate ? 0.95 : 0.05 },
+            is_unwanted_variant: { noul: 0.05 }
+          }
+        }
+      })
       jest.spyOn(youtube, 'search').mockImplementation(() =>
         Promise.resolve([
           {
@@ -148,7 +167,7 @@ describe('YouTubeMetadata', () => {
       expect(rec[0].url).toBe('https://youtube.com/watch?v=22222222222') // 1 is filtered by history
     })
 
-    test('filters out highly similar titles safely', async () => {
+    test('filters out highly similar titles safely via System 1', async () => {
       const lastTrack = {
         title: 'Artist - Song (Official Music Video)',
         url: 'https://youtube.com/watch?v=basebasebas'
@@ -156,10 +175,29 @@ describe('YouTubeMetadata', () => {
       const history = new Set()
 
       const rec = await youtube.getRecommendation([lastTrack], history)
-      // With the new deep semantic deduplication, both "Official Video" and "Lyric Video"
-      // are correctly flagged as the exact same song as "Official Music Video", leaving
-      // "Totally Different Song" as the only valid recommendation.
       expect(rec[0].url).toBe('https://youtube.com/watch?v=33333333333')
+    })
+  })
+
+  describe('searchBest (System 1 track selection)', () => {
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    test('selects the official original track over a cover or random re-upload', async () => {
+      jest.spyOn(youtube, 'search').mockResolvedValueOnce([
+        { title: 'Avenged Sevenfold - Afterlife (Acoustic Cover)', channel: 'RandomCoverChannel', url: 'https://youtube.com/watch?v=cover111' },
+        { title: 'Avenged Sevenfold - Afterlife [Official Music Video]', channel: 'Avenged Sevenfold', url: 'https://youtube.com/watch?v=HIRNdveLnJI' }
+      ])
+      gatekeeper.client.systemOne.mockResolvedValueOnce({
+        answers: {
+          best: { choice: '1' }
+        }
+      })
+
+      const best = await youtube.searchBest('Avenged Sevenfold Afterlife', 5)
+      expect(best.url).toBe('https://youtube.com/watch?v=HIRNdveLnJI')
+      expect(gatekeeper.client.systemOne).toHaveBeenCalled()
     })
   })
 })

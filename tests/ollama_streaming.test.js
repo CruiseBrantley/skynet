@@ -109,12 +109,9 @@ describe('Ollama Streaming Integration', () => {
         .trim()
     }
 
-    expect(cleanStreamBuffer('<<')).toBe('')
-    expect(cleanStreamBuffer('<<<')).toBe('')
-    expect(cleanStreamBuffer('<<<RUN_COMMAND: {"command": "get_host_stats"')).toBe('')
     expect(cleanStreamBuffer('<think>Analyzing user query')).toBe('')
     expect(cleanStreamBuffer('<action>{"name": "test"}')).toBe('')
-    expect(cleanStreamBuffer('<<<RUN_COMMAND: {"command": "test"}>>> Actual response')).toBe('Actual response')
+    expect(cleanStreamBuffer('<think>internal</think> Actual response')).toBe('Actual response')
   })
 
   test('queryOllama recovers response from streaming thinking block when content is empty', async () => {
@@ -267,6 +264,6 @@ describe('Ollama Streaming Integration', () => {
     expect(result.message.content).toBe('Success from 3.6-flash')
     expect(axios.post).toHaveBeenCalledTimes(2)
     expect(axios.post.mock.calls[0][0]).toContain('gemini-3.8-flash')
-    expect(axios.post.mock.calls[1][0]).toContain('gemini-3.6-flash')
+    expect(axios.post.mock.calls[1][0]).toContain('gemini-3.7-flash')
   })
 })

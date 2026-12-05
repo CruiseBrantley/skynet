@@ -255,18 +255,24 @@ class TelemetryEngine {
    * @param {string} [options.status] - 'all' | 'error' | 'success'
    * @param {string} [options.commandName] - Specific command filter
    * @param {string} [options.guildId] - Specific guild filter
+   * @param {number} [options.maxAgeMs] - Maximum age in milliseconds (events older than this are excluded)
    * @returns {Array<object>} Filtered events list in reverse chronological order
    */
-  getRecentLogs ({ limit = 15, status = 'all', commandName = null, guildId = null } = {}) {
+  getRecentLogs ({ limit = 15, status = 'all', commandName = null, guildId = null, maxAgeMs = null } = {}) {
     const lim = Math.max(1, Math.min(50, parseInt(limit) || 15))
     const statusFilter = (status || 'all').toLowerCase()
     const targetCmd = commandName ? commandName.toLowerCase().replace(/^\/+/, '') : null
+    const cutoff = maxAgeMs && typeof maxAgeMs === 'number' ? Date.now() - maxAgeMs : null
 
     const filtered = this.events.filter(e => {
       if (statusFilter === 'error' && e.success) return false
       if (statusFilter === 'success' && !e.success) return false
       if (targetCmd && e.commandName !== targetCmd) return false
       if (guildId && e.guildId !== guildId) return false
+      if (cutoff && e.timestamp) {
+        const eventTime = typeof e.timestamp === 'number' ? e.timestamp : new Date(e.timestamp).getTime()
+        if (eventTime < cutoff) return false
+      }
       return true
     })
 

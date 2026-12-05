@@ -28,7 +28,7 @@ function getGameServerProcesses () {
   } catch (err) {
     logger.warn(`gameServerDetector: Failed to read steam_apps.json: ${err.message}`)
   }
-  return ['IcarusServer-Win64-Shipping.exe', 'java.exe']
+  return ['IcarusServer-Win64-Shipping.exe', 'java.exe', 'enshrouded_server.exe']
 }
 
 /**

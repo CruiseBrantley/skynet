@@ -22,6 +22,7 @@ class LyricsService {
   constructor () {
     this.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36'
     this.cache = new Map() // In-memory cache for fast access
+    this._inFlight = new Map() // Deduplicate concurrent fetches for the same track
   }
 
   /**
@@ -69,10 +70,12 @@ class LyricsService {
     if (fs.existsSync(cacheFile) && this.isCacheValid(cacheFile)) {
       try {
         const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
-        logger.debug(`LyricsService: Cache hit (file) for ${title} by ${artist}`)
-        // Update in-memory cache
-        this.cache.set(cacheKey, cached.lyrics)
-        return cached.lyrics
+        if (cached.formatVersion === 2 && cached.lyrics) {
+          logger.debug(`LyricsService: Cache hit (file) for ${title} by ${artist}`)
+          // Update in-memory cache
+          this.cache.set(cacheKey, cached.lyrics)
+          return cached.lyrics
+        }
       } catch (err) {
         logger.warn(`LyricsService: Failed to read cache file: ${err.message}`)
       }
@@ -91,6 +94,7 @@ class LyricsService {
     try {
       const data = {
         lyrics,
+        formatVersion: 2,
         timestamp: Date.now(),
         ttl: CACHE_TTL
       }
@@ -142,26 +146,59 @@ class LyricsService {
     const cachedLyrics = this.getCachedLyrics(title, artist)
     if (cachedLyrics) return cachedLyrics
 
+    const inFlightKey = `${this.normalizeKey(title)}-${this.normalizeKey(artist || '')}`
+    if (this._inFlight.has(inFlightKey)) {
+      return this._inFlight.get(inFlightKey)
+    }
+
+    const promise = this._fetchLyricsUncached(title, artist).finally(() => {
+      this._inFlight.delete(inFlightKey)
+    })
+    this._inFlight.set(inFlightKey, promise)
+    return promise
+  }
+
+  async _fetchLyricsUncached (title, artist) {
     // Clean query: Remove common YouTube clutter and specific punctuation
     const cleanTitle = title.replace(/\(.*?\)|\[.*?\]/g, '').replace(/[!?]/g, '').trim()
+    const cleanArtist = (artist || '').replace(/\s*-\s*Topic$/i, '').replace(/VEVO$/i, '').trim()
 
-    // Try with Artist first, then Title Only fallback
-    const queries = [
-            `${cleanTitle} ${artist || ''}`.trim(),
-            cleanTitle
-    ]
+    // Build ordered query candidates: if title already contains "Artist - Track", try cleanTitle first
+    const querySet = new Set()
+    if (cleanTitle.includes(' - ')) {
+      querySet.add(cleanTitle)
+      if (cleanArtist) querySet.add(`${cleanTitle} ${cleanArtist}`.trim())
+    } else {
+      if (cleanArtist) querySet.add(`${cleanTitle} ${cleanArtist}`.trim())
+      querySet.add(cleanTitle)
+    }
+    const queries = [...querySet].filter(Boolean)
 
     for (const query of queries) {
       try {
-        // Priority 1: Direct Genius Search API
-        let lyrics = await this.discoveryviaGeniusAPI(query)
+        // Priority 1: LRCLIB open JSON API (fast, no bot blocking)
+        let lyrics = await this.discoveryViaLRCLIB(query)
+        if (lyrics) {
+          this.saveToCache(title, artist, lyrics)
+          return lyrics
+        }
+
+        // Priority 2: lyrics.ovh JSON API
+        lyrics = await this.discoveryViaLyricsOvh(cleanTitle, cleanArtist)
+        if (lyrics) {
+          this.saveToCache(title, artist, lyrics)
+          return lyrics
+        }
+
+        // Priority 3: Direct Genius Search API
+        lyrics = await this.discoveryviaGeniusAPI(query)
         if (lyrics) {
           // Cache the lyrics before returning
           this.saveToCache(title, artist, lyrics)
           return lyrics
         }
 
-        // Priority 2: AnimeSongLyrics (Specialized fallback for Anime)
+        // Priority 4: AnimeSongLyrics (Specialized fallback for Anime)
         const animeUrl = await this.findUrlViaGoogle(query, 'animesonglyrics.com')
         if (animeUrl) {
           lyrics = await this.extractFromAnimeSongLyrics(animeUrl)
@@ -171,7 +208,7 @@ class LyricsService {
           }
         }
 
-        // Priority 3: Google Search Scraper (Backup Discovery for Genius)
+        // Priority 5: Google/Bing Search Scraper (Backup Discovery for Genius)
         const geniusUrl = await this.findUrlViaGoogle(query, 'genius.com')
         if (geniusUrl) {
           lyrics = await this.extractFromGenius(geniusUrl)
@@ -181,7 +218,7 @@ class LyricsService {
           }
         }
 
-        // Priority 4: AZLyrics Fallback
+        // Priority 6: AZLyrics Fallback
         const azUrl = await this.findUrlViaGoogle(query, 'azlyrics.com')
         if (azUrl) {
           lyrics = await this.extractFromAZLyrics(azUrl)
@@ -201,13 +238,101 @@ class LyricsService {
   }
 
   /**
+     * Use LRCLIB's open JSON API for fast, clean lyrics without scraping blocks.
+     */
+  async discoveryViaLRCLIB (query) {
+    try {
+      const response = await axios.get('https://lrclib.net/api/search', {
+        params: { q: query },
+        headers: { 'User-Agent': 'SkynetBot/1.0' },
+        timeout: 5000
+      })
+
+      const results = Array.isArray(response.data) ? response.data : []
+      const candidates = results
+        .filter(r => (r.plainLyrics && r.plainLyrics.trim()) || (r.syncedLyrics && r.syncedLyrics.trim()))
+        .slice(0, 5)
+
+      if (candidates.length === 0) return null
+
+      let hit = candidates[0]
+      if (candidates.length > 1) {
+        try {
+          const gatekeeper = require('./System1Gatekeeper')
+          const state = `Requested song lyrics: "${query}"\n\nCandidates:\n` +
+            candidates.map((c, i) => `[${i}] ${c.artistName || 'Unknown'} - ${c.trackName || 'Unknown'} (Album: ${c.albumName || 'Unknown'})`).join('\n')
+          const criteria = {}
+          candidates.forEach((c, i) => {
+            criteria[String(i)] = `Candidate ${i} (${c.artistName} - ${c.trackName}) is the exact original song requested.`
+          })
+          const s1 = await gatekeeper.client.systemOne({
+            state,
+            timeout: 10000,
+            questions: {
+              best: {
+                type: 'choice',
+                instructions: 'Which candidate is the exact original song requested (not a cover, instrumental, karaoke, or remix unless requested)?',
+                criteria
+              }
+            }
+          })
+          const idx = parseInt(s1?.answers?.best?.choice, 10)
+          if (!Number.isNaN(idx) && candidates[idx]) {
+            hit = candidates[idx]
+          }
+        } catch (_) {}
+      }
+
+      logger.info(`LyricsService: Found LRCLIB hit: ${hit.artistName} - ${hit.trackName}`)
+      const raw = (hit.plainLyrics && hit.plainLyrics.trim())
+        ? hit.plainLyrics.trim()
+        : hit.syncedLyrics.replace(/\[\d{2}:\d{2}(?:\.\d{2,3})?\]\s*/g, '').trim()
+
+      return await this.sanitizeLyrics(raw)
+    } catch (err) {
+      logger.warn(`LyricsService: LRCLIB search failed: ${err.message}`)
+      return null
+    }
+  }
+
+  /**
+     * Use lyrics.ovh JSON API as a secondary structured fallback.
+     */
+  async discoveryViaLyricsOvh (cleanTitle, cleanArtist) {
+    let artistName = cleanArtist
+    let trackName = cleanTitle
+
+    if (cleanTitle.includes(' - ')) {
+      const parts = cleanTitle.split(' - ')
+      artistName = parts[0].trim()
+      trackName = parts.slice(1).join(' - ').trim()
+    }
+
+    if (!artistName || !trackName) return null
+
+    try {
+      const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artistName)}/${encodeURIComponent(trackName)}`
+      const response = await axios.get(url, { timeout: 5000 })
+      const lyrics = response.data?.lyrics?.trim()
+      if (lyrics) {
+        logger.info(`LyricsService: Found lyrics.ovh hit: ${artistName} - ${trackName}`)
+        return await this.sanitizeLyrics(lyrics)
+      }
+      return null
+    } catch (_) {
+      return null
+    }
+  }
+
+  /**
      * Use Genius's internal search API for reliable discovery.
      */
   async discoveryviaGeniusAPI (query) {
     try {
       const searchUrl = `https://genius.com/api/search/multi?q=${encodeURIComponent(query)}`
       const response = await axios.get(searchUrl, {
-        headers: { 'User-Agent': this.userAgent, Accept: 'application/json' }
+        headers: { 'User-Agent': this.userAgent, Accept: 'application/json' },
+        timeout: 5000
       })
 
       const sections = response.data?.response?.sections || []
@@ -228,33 +353,31 @@ class LyricsService {
   }
 
   /**
-     * Fallback: Search Google to find a specific website's URL.
+     * Fallback: Search DuckDuckGo / Bing to find a specific website's URL.
      */
   async findUrlViaGoogle (query, domain) {
-    try {
-      // Try DuckDuckGo first (Lite)
-      let searchUrl = `https://duckduckgo.com/html/?q=${encodeURIComponent(`${query} site:${domain}`)}`
-      let response = await axios.get(searchUrl, { headers: { 'User-Agent': this.userAgent } })
-      let html = response.data
+    const regex = new RegExp(`https://(?:www\\.)?${domain.replace(/\./g, '\\.')}/[^"\\s<>]{5,100}`, 'g')
+    const searchEngines = [
+      `https://duckduckgo.com/html/?q=${encodeURIComponent(`${query} site:${domain}`)}`,
+      `https://www.bing.com/search?q=${encodeURIComponent(`${query} site:${domain}`)}`
+    ]
 
-      // If DDG fails (e.g. detected), try Bing (very lenient with scraper headers)
-      if (!html.includes(domain)) {
-        searchUrl = `https://www.bing.com/search?q=${encodeURIComponent(`${query} site:${domain}`)}`
-        response = await axios.get(searchUrl, { headers: { 'User-Agent': this.userAgent } })
-        html = response.data
-      }
-
-      const regex = new RegExp(`https://${domain.replace(/\./g, '\\.')}/[^"\\s<>]{5,100}`, 'g')
-      const matches = html.match(regex)
-
-      if (matches && matches.length > 0) {
-        return matches[0].split(/[">]/)[0]
-      }
-
-      return null
-    } catch (err) {
-      return null
+    for (const searchUrl of searchEngines) {
+      try {
+        const response = await axios.get(searchUrl, {
+          headers: { 'User-Agent': this.userAgent },
+          timeout: 5000
+        })
+        if (response.status === 200 && typeof response.data === 'string') {
+          const matches = response.data.match(regex)
+          if (matches && matches.length > 0) {
+            return matches[0].split(/[">]/)[0]
+          }
+        }
+      } catch (_) {}
     }
+
+    return null
   }
 
   /**
@@ -340,12 +463,11 @@ class LyricsService {
     // Stage 1: Fast Regex Pre-Filter (Genius Specific Metadata)
     let cleaned = text
       .replace(/\d+\s+Contributors.*?Lyrics/is, '') // Strip "XX Contributors... Lyrics" header
-      .replace(/\[(?:Chorus|Verse|Pre-Chorus|Bridge|Outro|Intro|Hook)\]/gi, '') // Remove specific metadata brackets only
       .replace(/\n{3,}/g, '\n\n') // Normalize repeats
       .replace(/^\n+|\n+$/g, '')
       .trim()
 
-    // Stage 2: AI Refinement Pass (Deep Clean)
+    // Stage 2: AI Refinement & Formatting Pass
     try {
       const aiCleaned = await this.cleanLyricsWithAI(cleaned)
       if (aiCleaned && aiCleaned.length > 50) {
@@ -359,27 +481,40 @@ class LyricsService {
   }
 
   /**
-     * Use Gemini (via ollama.js) to strip metadata and return pure lyrics.
+     * Use LLM (via ollama.js) to strip metadata and format lyrics cleanly into stanzas.
      */
   async cleanLyricsWithAI (text) {
     try {
       const { queryOllama } = require('./ollama')
 
-      const prompt = `Below is a raw scrape of song lyrics which may contain metadata, contributor notes, website jargon (like "Read More"), or descriptions.
+      const prompt = `Below is raw song lyrics text (which may lack stanza breaks, have messy line wraps, or contain website metadata).
 
-CLEANING RULES:
-1. Return ONLY the actual song lyrics.
-2. Strip all platform metadata, contributor credits, and song descriptions (the "About" or "Background" text).
-3. If you see text about the song's meaning, history, or band trivia, DISCARD IT.
-4. Preserve the structure of the verses and choruses.
-5. Do NOT include any introductory or concluding remarks.
+CLEANING & FORMATTING RULES:
+1. Return ONLY the formatted song lyrics — no intro, no outro, no commentary.
+2. Strip all platform metadata, contributor credits, "Read More", and song descriptions/trivia.
+3. Group lines into natural stanzas (verses, choruses, bridges, outros) separated by a single blank line.
+4. Use clean bold section headers like **Chorus**, **Verse 1**, **Bridge** where appropriate so it reads clearly in Discord.
+5. Fix obvious capitalization/line-break/punctuation glitches while faithfully preserving the original words, slang, and meaning.
 6. If the text appears to be entirely metadata/description with no lyrics, return an empty string.
 
 RAW TEXT:
-${text.substring(0, 5000)}`
+${text.substring(0, 8000)}`
 
-      const result = await queryOllama('/api/generate', { prompt }, 1) // Level 1: Gemini
-      return result?.response?.trim() || null
+      let timeoutId
+      const timeoutPromise = new Promise((_resolve, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('AI formatting timed out after 8000ms')), 8000)
+        if (timeoutId.unref) timeoutId.unref()
+      })
+
+      try {
+        const result = await Promise.race([
+          queryOllama('/api/generate', { prompt, think: false }, 0),
+          timeoutPromise
+        ])
+        return result?.response?.trim() || null
+      } finally {
+        clearTimeout(timeoutId)
+      }
     } catch (err) {
       logger.warn(`LyricsService: AI cleaning failed: ${err.message}`)
       return text // Return regex-cleaned text as fallback

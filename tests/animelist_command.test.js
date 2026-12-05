@@ -4,6 +4,10 @@ const ActionExecutor = require("../util/ActionExecutor")
 
 jest.mock("../util/malClient")
 jest.mock("../util/ActionExecutor")
+jest.mock("../util/actions/anime_sync", () => ({
+  ...jest.requireActual("../util/actions/anime_sync"),
+  getAnimeDetails: jest.fn().mockResolvedValue(null)
+}))
 jest.mock("../logger")
 
 describe("Slash Command: /animelist", () => {

@@ -52,12 +52,19 @@ describe('manage_steam_apps Action', () => {
       action: 'update',
       key: 'test_game',
       data: {
-        queryPort: 27099
+        queryPort: 27099,
+        gamePort: 27015,
+        publicIp: '1.2.3.4',
+        password: 'secretpassword',
+        instructions: 'Direct connect via 1.2.3.4:27015'
       }
     })
 
     expect(updateRes).toContain('Successfully updated')
     expect(updateRes).toContain('27099')
+    expect(updateRes).toContain('27015')
+    expect(updateRes).toContain('1.2.3.4')
+    expect(updateRes).toContain('secretpassword')
   })
 
   test('removes the server configuration', async () => {

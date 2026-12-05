@@ -8,8 +8,7 @@ const agentMemory = require('../util/AgentMemory')
 const ActionExecutor = require('../util/ActionExecutor')
 const { extractKeyframes, isVideoOrGif } = require('../util/videoFrameExtractor')
 
-const { COMMAND_REGEX, SCRUB_REGEX } = require('../util/chat/constants')
-const { scrubTags } = require('../util/chat/scrubTags')
+const { stripBotPrefix } = require('../util/chat/constants')
 const { fetchAndFormatContext } = require('../util/chat/contextHelper')
 const AgentTurnManager = require('../util/chat/AgentTurnManager')
 const mentionResolver = require('../util/MentionResolver')
@@ -34,10 +33,7 @@ module.exports = {
       option.setName('image')
         .setDescription('Optional image to analyze (Vision models only)')
         .setRequired(false)),
-  execute,
-  scrubTags,
-  COMMAND_REGEX,
-  SCRUB_REGEX
+  execute
 }
 
 async function execute (interaction, database) {
@@ -97,6 +93,8 @@ async function execute (interaction, database) {
       const isOwner = Boolean(interaction.user?.id === process.env.OWNER_ID)
       const promptOptions = { isOwner, isDM, guildId: interaction.guildId, userId: interaction.user?.id }
 
+      let fetchedChannelMessages = null
+
       // Direct Message (1-on-1) Mode: Unified persistent local conversationStore
       if (isDM) {
         // Sync incrementally from Discord if available
@@ -105,10 +103,14 @@ async function execute (interaction, database) {
         }
 
         const storedHistory = conversationStore.getHistory(profileId, 20)
-        const formatted = storedHistory.map(m => ({
-          role: m.role || 'user',
-          content: m.author ? `@${m.author}: ${m.content}` : m.content
-        }))
+        const formatted = storedHistory.map(m => {
+          const isAssistant = m.role === 'assistant'
+          const clean = isAssistant ? stripBotPrefix(m.content, botName).trim() : m.content
+          return {
+            role: m.role || 'user',
+            content: isAssistant ? clean : (m.author ? `@${m.author}: ${clean}` : clean)
+          }
+        })
 
         channelHistories[channelId] = {
           time: Date.now(),
@@ -129,7 +131,10 @@ async function execute (interaction, database) {
         try {
           const history = (!waitedForQueue && interaction.recentMessages)
             ? interaction.recentMessages
-            : await fetchAndFormatContext(interaction.channel, interaction.client?.user?.id, 20, interaction.triggeringMessageId || interaction.id)
+            : await fetchAndFormatContext(interaction.channel, interaction.client?.user?.id, 50, interaction.triggeringMessageId || interaction.id)
+          if (history && history._rawMessages) {
+            fetchedChannelMessages = history._rawMessages
+          }
           channelHistories[channelId].messages.push(...history)
           logger.info(`Populated ${history.length} historical messages for channel context.`)
         } catch (err) {
@@ -177,22 +182,26 @@ async function execute (interaction, database) {
       }
 
       const userHandle = `@${interaction.user.username}${interaction.member?.nickname ? ` (${interaction.member.nickname})` : ''}`
-      const userMessage = { role: 'user', content: `${userHandle}: ${messageText}${attachedText}` }
+      const msgIdPrefix = (!isDM && (interaction.triggeringMessageId || interaction.id))
+        ? `[ID: ${interaction.triggeringMessageId || interaction.id}] `
+        : ''
+      const userMessage = { role: 'user', content: `${msgIdPrefix}${userHandle}: ${messageText}${attachedText}` }
       if (base64Images && base64Images.length > 0) {
         userMessage.images = base64Images
       }
       channelHistories[channelId].messages.push(userMessage)
 
       // Sliding Window Context Capping:
-      // Reserve index 0 (System Prompt), then only keep the last 20 chat elements (10 back-and-forth pairs).
-      if (channelHistories[channelId].messages.length > 21) {
+      // Reserve index 0 (System Prompt), then only keep the last 50 chat elements (25 back-and-forth pairs).
+      if (channelHistories[channelId].messages.length > 51) {
         channelHistories[channelId].messages = [
           channelHistories[channelId].messages[0],
-          ...channelHistories[channelId].messages.slice(-20)
+          ...channelHistories[channelId].messages.slice(-50)
         ]
       }
 
-      // Inject dynamic system context
+      // Inject dynamic system context (only include slash commands in text when native Ollama tools schema is active)
+      const hasNativeToolsSchema = typeof ActionExecutor.getOllamaToolsSchema === 'function'
       let commandsContext = interaction.isProactive
         ? 'No tools or actions available in proactive chat mode.'
         : 'Available Commands & Actions:\n'
@@ -216,15 +225,37 @@ async function execute (interaction, database) {
           return `- ${c.data?.name || c.name}: ${c.data?.description || c.description}${paramStr}`
         }).join('\n')
       }
-      if (!interaction.isProactive) {
+      if (!interaction.isProactive && !hasNativeToolsSchema) {
         commandsContext += '\n' + ActionExecutor.listActions(promptOptions).map(a => `- ${a.name}: ${a.description} (JSON Params: ${JSON.stringify(a.schema)})`).join('\n')
       }
       let logsContext = 'No recent logs available.'
       try {
         const logPath = path.join(__dirname, '../logs/combined.log')
         if (fs.existsSync(logPath)) {
-        // Cap logs to the last 8 lines, and truncate each line to 200 chars to avoid massive token bloat from giant stack traces
-          const logLines = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(l => l.trim().length > 0).slice(-8).map(l => l.substring(0, 200))
+          // Read only the last 16 KB from the tail of combined.log instead of loading the entire multi-MB file
+          let rawTail = ''
+          if (typeof fs.statSync === 'function' && typeof fs.openSync === 'function' && typeof fs.readSync === 'function' && typeof fs.closeSync === 'function') {
+            const stat = fs.statSync(logPath)
+            const tailBytes = Math.min(stat.size, 16384)
+            if (tailBytes > 0) {
+              const fd = fs.openSync(logPath, 'r')
+              try {
+                const buf = Buffer.alloc(tailBytes)
+                fs.readSync(fd, buf, 0, tailBytes, stat.size - tailBytes)
+                rawTail = buf.toString('utf8')
+                if (stat.size > tailBytes) {
+                  const firstNewline = rawTail.indexOf('\n')
+                  if (firstNewline !== -1) rawTail = rawTail.slice(firstNewline + 1)
+                }
+              } finally {
+                fs.closeSync(fd)
+              }
+            }
+          } else {
+            rawTail = fs.readFileSync(logPath, 'utf8')
+          }
+          // Cap logs to the last 8 lines, and truncate each line to 200 chars to avoid massive token bloat from giant stack traces
+          const logLines = rawTail.trim().split('\n').filter(l => l.trim().length > 0).slice(-8).map(l => l.substring(0, 200))
           logsContext = 'Recent System Logs (Format: JSON):\n' + logLines.join('\n')
         }
       } catch (e) {
@@ -233,15 +264,14 @@ async function execute (interaction, database) {
 
       const currentIsBackup = false
 
-      mentionResolver.record(interaction.user.username, interaction.user.id, interaction.guildId)
-      if (interaction.member?.nickname) mentionResolver.record(interaction.member.nickname, interaction.user.id, interaction.guildId)
+      mentionResolver.recordUser(interaction.user, interaction.member, interaction.guildId)
 
       // ---------------------------------------------
       // 🧊 Context Enrichment: Real-time Channel State
-      // Fetch recent messages to see IDs and Reactions so actions like add_reaction or send_thread can target them
+      // Reuse already-fetched messages when available; otherwise fetch recent messages to record mentions and fallback context
       let channelContext = 'Recent Channel Context:\n(No recent history available)'
       try {
-        const recentMessages = await interaction.channel.messages.fetch({ limit: 20 })
+        const recentMessages = fetchedChannelMessages || await interaction.channel.messages.fetch({ limit: 50 })
         const botId = interaction.client?.user?.id
         const validMessages = [...recentMessages.values()].filter(m => {
           if (botId && m.author?.id === botId && /is thinking\.\.\.|is autonomously executing/i.test(m.content || '')) {
@@ -250,11 +280,13 @@ async function execute (interaction, database) {
           return true
         })
         channelContext = 'Recent Channel Context:\n' + validMessages.map(m => {
-          mentionResolver.record(m.author.username, m.author.id, interaction.guildId)
-          if (m.member?.nickname) mentionResolver.record(m.member.nickname, m.author.id, interaction.guildId)
+          if (!m.author?.bot && (!botId || m.author?.id !== botId)) {
+            mentionResolver.recordUser(m.author, m.member, interaction.guildId)
+          }
 
           const reactions = m.reactions.cache.map(r => `${r.emoji.name} (x${r.count})`).join(', ')
-          const authorHandle = `@${m.author.username}${m.member?.nickname ? ` (${m.member.nickname})` : ''}`
+          const displayName = m.member?.displayName || m.author.displayName || m.author.globalName || m.author.username
+          const authorHandle = `@${displayName}`
 
           // Resolve mentions in the text for the AI's convenience
           let enrichedContent = m.content
@@ -264,8 +296,9 @@ async function execute (interaction, database) {
               const id = mention.replace(/[<@!>]/g, '')
               const user = interaction.client.users.cache.get(id)
               if (user) {
-                enrichedContent = enrichedContent.replaceAll(mention, `@${user.username}`)
-                mentionResolver.record(user.username, id, interaction.guildId)
+                const name = user.displayName || user.globalName || user.username
+                enrichedContent = enrichedContent.replaceAll(mention, `@${name}`)
+                mentionResolver.recordUser(user, null, interaction.guildId)
               }
             }
           }
@@ -309,7 +342,12 @@ async function execute (interaction, database) {
       let resourcesContext = ''
       if (interaction.guild && interaction.guild.channels && interaction.guild.emojis) {
         try {
-          const rawChannels = await interaction.guild.channels.fetch().catch(() => null)
+          const cachedChannels = interaction.guild.channels.cache
+          const rawChannels = (cachedChannels && cachedChannels.size > 0)
+            ? cachedChannels
+            : (typeof interaction.guild.channels.fetch === 'function'
+                ? await interaction.guild.channels.fetch().catch(() => null)
+                : null)
           const activeChannelsList = rawChannels
             ? [...rawChannels.values()]
                 .filter(c => typeof c.isTextBased === 'function' && c.isTextBased())
@@ -317,72 +355,84 @@ async function execute (interaction, database) {
                 .join('\n')
             : `  - #${interaction.channel?.name || 'unknown'} (ID: "${interaction.channelId}")`
 
+          const voiceChannelsList = rawChannels
+            ? [...rawChannels.values()]
+                .filter(c => typeof c.isVoiceBased === 'function' && c.isVoiceBased())
+                .map(c => {
+                  const members = c.members ? [...c.members.values()].map(m => m.displayName || m.user?.username).filter(Boolean) : []
+                  return members.length > 0
+                    ? `  - 🔊 ${c.name} (ID: "${c.id}", Active users: ${members.join(', ')})`
+                    : `  - 🔊 ${c.name} (ID: "${c.id}")`
+                })
+                .join('\n')
+            : ''
+
           const emojis = interaction.guild.emojis.cache ? [...interaction.guild.emojis.cache.values()] : []
           const customEmojisList = emojis
             .map(e => `  - :${e.name}: -> <:${e.name}:${e.id}> (Reaction ID: "${e.id}")`)
             .join('\n') || '  None'
 
-          resourcesContext = `\n[AVAILABLE GUILD RESOURCES]\nText Channels on this server:\n${activeChannelsList}\n\nCustom Emojis on this server:\n${customEmojisList}\n`
+          resourcesContext = `\n[AVAILABLE GUILD RESOURCES]\nText Channels on this server:\n${activeChannelsList}\n\nVoice Channels on this server:\n${voiceChannelsList || '  None'}\n\nCustom Emojis on this server:\n${customEmojisList}\n`
         } catch (resErr) {
           logger.warn(`Failed to fetch guild resources for chat context: ${resErr.message}`)
         }
       }
 
+      // Pin Discord thread starter premise so long threads never lose their original topic/tone
+      let threadContextBlock = ''
+      if (interaction.channel && typeof interaction.channel.isThread === 'function' && interaction.channel.isThread()) {
+        try {
+          const starter = typeof interaction.channel.fetchStarterMessage === 'function'
+            ? await interaction.channel.fetchStarterMessage().catch(() => null)
+            : null
+          const starterAuthor = starter?.member?.displayName || starter?.author?.displayName || starter?.author?.username || null
+          const starterText = starter?.content ? starter.content.trim().slice(0, 400) : null
+          const parts = [`Thread Name: "${interaction.channel.name || 'Unnamed Thread'}"`]
+          if (interaction.channel.parent?.name) parts.push(`Parent Channel: #${interaction.channel.parent.name}`)
+          if (starterText) parts.push(`Original Starter Message${starterAuthor ? ` by @${starterAuthor}` : ''}: "${starterText}"`)
+          threadContextBlock = `[THREAD CONTEXT]\n${parts.join('\n')}`
+        } catch (threadErr) {
+          logger.warn(`Failed to fetch thread starter context: ${threadErr.message}`)
+        }
+      }
+
+      // Collect active participants for scoped user.* memory filtering
+      const activeUserSet = new Set()
+      const addActiveUser = (u, m) => {
+        if (!u || u.bot) return
+        if (u.id) activeUserSet.add(String(u.id).toLowerCase())
+        if (u.username) activeUserSet.add(u.username.toLowerCase())
+        if (u.globalName) activeUserSet.add(u.globalName.toLowerCase())
+        if (m?.displayName) activeUserSet.add(m.displayName.toLowerCase())
+      }
+      addActiveUser(interaction.user, interaction.member)
+      if (fetchedChannelMessages && typeof fetchedChannelMessages.values === 'function') {
+        for (const m of fetchedChannelMessages.values()) {
+          addActiveUser(m.author, m.member)
+        }
+      }
+      const activeUsers = [...activeUserSet]
+
       // Keep history unmodified to preserve standard ChatML structure
       const finalPromptMessages = channelHistories[channelId].messages
 
-      // Append channel context and resources context directly to the systemPrompt option
-      const contextPrefix = channelContext + (resourcesContext ? `\n${resourcesContext}` : '')
-      const enhancedSystemPrompt = getBasePrompt(promptOptions) + '\n\n' + contextPrefix
+      // Append static guild resources first (preserving KV-cache prefix), and only include channelContext when not already present in ChatML history
+      const hasChatMLChannelHistory = !isDM && finalPromptMessages.length > 2
+      const contextBlocks = [
+        resourcesContext ? resourcesContext.trim() : '',
+        threadContextBlock,
+        !hasChatMLChannelHistory ? channelContext : ''
+      ].filter(Boolean).join('\n\n')
+      const enhancedSystemPrompt = contextBlocks
+        ? `${getBasePrompt(promptOptions)}\n\n${contextBlocks}`
+        : getBasePrompt(promptOptions)
 
-      // Detect code-heavy intent or error remediation on current user message
-      const codeRegex = /\b(slash command|create_command|create command|create_slash_command|disable_slash_command|enable_slash_command|create action|create_action|modify_action|write code|code a|implement a function|fix the code|fix the command|fix command|rebuild the command|rebuild command|custom command|bot command|new command|add command|make command|build command|update command|change command|patch command)\b|\b(make|build|create|write|implement|fix|update|rebuild|code)\b.*\b(command|action|feature|endpoint|function|slash command)\b/i
-      const errorReportRegex = /\b(download failed|audio failed|failed|not working|broke|broken|crash|crashing|error|threw|exception|bug|issue|fix this|fix it|why did it fail|remedy)\b/i
-      const isExplicitCode = codeRegex.test(messageText)
-      const isErrorReport = errorReportRegex.test(messageText)
-      const isCodeTask = isExplicitCode || isErrorReport
+      // Code/repair intent is classified by System 1 pre-turn routing in AgentTurnManager (or explicitly set on interaction)
+      const isCodeTask = Boolean(interaction.isCodeTask)
 
       let effectiveSystemPrompt = enhancedSystemPrompt
       if (interaction.isProactive) {
         effectiveSystemPrompt += '\n\n[PROACTIVE CASUAL CHAT MODE: You are observing a conversation in #' + (interaction.channel?.name || 'chat') + ' and deciding whether to chime in.\n- If chiming in is natural, witty, or helpful, reply in 1-2 SHORT sentences max (under 180 characters) like a Discord server member.\n- If chiming in would be intrusive, awkward, or the message is simple chatter/acknowledgment (e.g. "yeah", "ok", "cool") not calling on you, respond strictly with NOOP.\n- Output ONLY your conversational remark or NOOP. DO NOT monologue, DO NOT list tools or commands, DO NOT ask how you can assist as a bot.]'
-      } else if (isCodeTask) {
-        effectiveSystemPrompt += '\n\n[SYSTEM DIRECTIVE: CODE & ERROR REMEDIATION SYNTHESIS]\nIf creating, fixing, or patching a Discord slash command or internal action, you MUST invoke create_slash_command or create_action via tool calls in your response.\nNEVER output conversational promises like "Fixing it now" or "Let me check" without executing the tool in the same turn.'
-
-        // Auto-inject existing source code of any command or action mentioned in conversation or recent error
-        try {
-          const commandManager = require('../util/commandManager')
-          const allRegistered = commandManager.listSlashCommands()
-          let inspectedContext = ''
-
-          // 1. Check commands explicitly mentioned in messages
-          for (const cmd of allRegistered) {
-            const cmdPattern = new RegExp(`\\b(\\/?${cmd.name})\\b`, 'i')
-            if (cmdPattern.test(messageText) || finalPromptMessages.slice(-4).some(m => cmdPattern.test(m.content || ''))) {
-              const inspectRes = commandManager.inspectSlashCommand(cmd.name)
-              if (inspectRes.success && inspectRes.content) {
-                inspectedContext += `\n\n[EXISTING SOURCE CODE FOR SLASH COMMAND "/${cmd.name}"]:\n\`\`\`javascript\n${inspectRes.content}\n\`\`\`\nTo fix or update this command, output create_slash_command with name "${cmd.name}" and the complete corrected JavaScript code.`
-              }
-            }
-          }
-
-          // 2. If user reports an error and no command was explicitly named, inject the most recently executed/created custom command
-          if (isErrorReport && !inspectedContext) {
-            const dynamicCmds = allRegistered.filter(c => ['soundboard', 'dice', 'roll'].includes(c.name))
-            const targetCmd = dynamicCmds[0] || allRegistered[0]
-            if (targetCmd) {
-              const inspectRes = commandManager.inspectSlashCommand(targetCmd.name)
-              if (inspectRes.success && inspectRes.content) {
-                inspectedContext += `\n\n[RECENTLY EXECUTED SLASH COMMAND "/${targetCmd.name}"]:\n\`\`\`javascript\n${inspectRes.content}\n\`\`\`\nThe user is reporting a failure in recent execution. Diagnose the failure, fix the code, and re-create it immediately using create_slash_command with name "${targetCmd.name}".`
-              }
-            }
-          }
-
-          if (inspectedContext) {
-            effectiveSystemPrompt += inspectedContext
-          }
-        } catch (inspectErr) {
-          logger.warn(`Failed to auto-inspect commands for chat context: ${inspectErr.message}`)
-        }
       }
 
       logger.info(`Chat Context: Sending prompt with ${finalPromptMessages.length} messages. Commands: ${ActionExecutor.listActions().length} available. isCodeTask=${isCodeTask}`)
@@ -392,6 +442,8 @@ async function execute (interaction, database) {
         commandsContext,
         logsContext,
         guildId: interaction.guildId,
+        channelId,
+        activeUsers,
         userId: interaction.user?.id || null,
         systemPrompt: effectiveSystemPrompt
       }

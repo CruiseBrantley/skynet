@@ -1,10 +1,20 @@
 #!/bin/bash
 # Skynet Configuration and Environment Backup Utility
-# Securely archives all unversioned, sensitive, and local state files to a safe location outside the git repository.
+# Securely archives all unversioned, sensitive, and local state files locally
+# and mirrors them to the Raspberry Pi off-box backup target.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$PROJECT_DIR" || exit 1
 
 BACKUP_DIR="$HOME/skynet-backups"
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 ARCHIVE_NAME="skynet_config_backup_$TIMESTAMP.tar.gz"
+REMOTE_TARGET="${SKYNET_BACKUP_REMOTE:-pi@192.168.50.60}"
+REMOTE_DIR="${SKYNET_BACKUP_REMOTE_DIR:-~/skynet-backups}"
+SSH_KEY="${SKYNET_BACKUP_SSH_KEY:-$HOME/.ssh/openclaw_id_ed25519}"
+LOCAL_RETENTION_DAYS="${SKYNET_BACKUP_LOCAL_DAYS:-14}"
+REMOTE_RETENTION_DAYS="${SKYNET_BACKUP_REMOTE_DAYS:-30}"
 
 # Create the external backup directory if it doesn't exist
 mkdir -p "$BACKUP_DIR"
@@ -45,11 +55,29 @@ echo "Compressing into archive..."
 tar -czf "$BACKUP_DIR/$ARCHIVE_NAME" "${VALID_FILES[@]}"
 
 if [ $? -eq 0 ]; then
-    echo "SUCCESS: Backup complete!"
+    echo "SUCCESS: Local backup complete: $BACKUP_DIR/$ARCHIVE_NAME"
+
+    # Prune local backups older than retention window
+    find "$BACKUP_DIR" -name "skynet_config_backup_*.tar.gz" -type f -mtime +"$LOCAL_RETENTION_DAYS" -delete 2>/dev/null || true
+
+    # Mirror archive to Raspberry Pi over SSH
+    if [ -n "$REMOTE_TARGET" ] && [ -f "$SSH_KEY" ]; then
+        echo "Syncing backup to $REMOTE_TARGET:$REMOTE_DIR ..."
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_TARGET" "mkdir -p $REMOTE_DIR" && \
+        scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$BACKUP_DIR/$ARCHIVE_NAME" "$REMOTE_TARGET:$REMOTE_DIR/" && \
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_TARGET" "find $REMOTE_DIR -name 'skynet_config_backup_*.tar.gz' -type f -mtime +$REMOTE_RETENTION_DAYS -delete"
+        if [ $? -eq 0 ]; then
+            echo "SUCCESS: Off-box backup mirrored to $REMOTE_TARGET:$REMOTE_DIR/$ARCHIVE_NAME"
+        else
+            echo "WARNING: Off-box SSH backup to $REMOTE_TARGET failed (local backup preserved)."
+        fi
+    fi
+
     echo ""
     echo "To restore this backup on a fresh git clone:"
     echo "  1. Copy the archive into your new 'skynet' directory."
     echo "  2. Run:  tar -xzf $ARCHIVE_NAME"
 else
     echo "ERROR: Compression failed."
+    exit 1
 fi

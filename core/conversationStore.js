@@ -1,6 +1,8 @@
 const fs = require('fs')
 const path = require('path')
 const logger = require('../logger')
+const { stripBotPrefix } = require('../util/chat/constants')
+const { isStatusMessageId } = require('../util/inFlightChannels')
 
 const DATA_DIR = path.join(__dirname, '../data/conversations')
 
@@ -47,7 +49,20 @@ class ConversationStore {
         const raw = fs.readFileSync(filePath, 'utf8')
         const parsed = JSON.parse(raw)
         if (Array.isArray(parsed)) {
+          let dirty = false
+          for (const m of parsed) {
+            if (m && m.role === 'assistant' && typeof m.content === 'string') {
+              const cleaned = stripBotPrefix(m.content, m.author || 'Skynet').trim()
+              if (cleaned !== m.content) {
+                m.content = cleaned
+                dirty = true
+              }
+            }
+          }
           this._cache.set(profileId, { messages: parsed, mtime: fileMtime })
+          if (dirty) {
+            this._save(profileId)
+          }
           return parsed
         }
       } catch (err) {
@@ -104,14 +119,15 @@ class ConversationStore {
   }
 
   /**
-   * Checks if content is an ephemeral thinking/status placeholder.
+   * Checks if a message is an ephemeral thinking/status placeholder (by tracked ID or status header).
    */
-  isStatusMessage (content) {
+  isStatusMessage (content, discordId = null) {
+    if (discordId && typeof isStatusMessageId === 'function' && isStatusMessageId(discordId)) {
+      return true
+    }
     if (!content || typeof content !== 'string') return false
     const trimmed = content.trim().replace(/^\*+|\*+$/g, '').trim()
-    return /is thinking\.\.\./i.test(trimmed) ||
-           /is autonomously executing/i.test(trimmed) ||
-           /^[•✓✗]\s+/m.test(trimmed)
+    return /^(?:[\w\s-]+ )?is (?:thinking\.\.\.|autonomously executing)/i.test(trimmed)
   }
 
   /**
@@ -121,7 +137,7 @@ class ConversationStore {
     if (!content || typeof content !== 'string' || !content.trim()) return null
 
     // Never persist ephemeral status or thinking messages
-    if (this.isStatusMessage(content)) {
+    if (this.isStatusMessage(content, discordId)) {
       return null
     }
 
@@ -139,7 +155,11 @@ class ConversationStore {
       }
     }
 
-    const trimmedContent = content.trim()
+    let trimmedContent = content.trim()
+    if (role === 'assistant' || author === 'Skynet') {
+      trimmedContent = stripBotPrefix(trimmedContent, author || 'Skynet').trim()
+      if (!trimmedContent) return null
+    }
     const now = timestamp || Date.now()
 
     // Deduplicate duplicate assistant or user messages with identical content within 3 minutes
@@ -217,7 +237,10 @@ class ConversationStore {
 
         if (!msg.content || typeof msg.content !== 'string') continue
         const isBot = msg.author?.id === botUserId || msg.author?.bot
-        const cleanContent = msg.content.replace(new RegExp(`<@!?${botUserId}>`, 'g'), '').trim()
+        let cleanContent = msg.content.replace(new RegExp(`<@!?${botUserId}>`, 'g'), '').trim()
+        if (isBot) {
+          cleanContent = stripBotPrefix(cleanContent, 'Skynet').trim()
+        }
         if (!cleanContent) continue
 
         const entry = this.appendMessage(profileId, {

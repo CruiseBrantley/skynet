@@ -29,6 +29,7 @@ class AgentLoop {
     this._recentActions = [] // Ring buffer of recent decisions/actions
     this._bot = null // Discord client reference, injected on start()
     this._tickCount = 0 // Total evaluations run
+    this._secondaryOllamaState = { downSince: null, alertedAt: null }
   }
 
   /**
@@ -91,6 +92,15 @@ class AgentLoop {
         }
       }
 
+      // 2b. Secondary Ollama Node Health Check (Every ~30 minutes / 6 ticks)
+      if (this._tickCount % 6 === 0 && process.env.OLLAMA_SECONDARY_HOST) {
+        try {
+          await this._checkSecondaryOllamaHealth()
+        } catch (healthErr) {
+          logger.warn(`AgentLoop: Secondary Ollama health check error: ${healthErr.message}`)
+        }
+      }
+
       // 3. Proactive "Interjection" check for whitelisted guilds (deprecated in favor of real-time System 1 Gatekeeper)
       if (process.env.LEGACY_PROACTIVE_POLLING === 'true') {
         await this._checkProactiveGuilds()
@@ -113,6 +123,82 @@ class AgentLoop {
       if (adapter) return adapter.client || adapter
     }
     return this._bot
+  }
+
+  _probeTcpPort (host, port, timeoutMs = 1500) {
+    return new Promise((resolve) => {
+      const net = require('net')
+      const socket = net.createConnection({ host, port })
+      let settled = false
+      const done = (ok) => {
+        if (settled) return
+        settled = true
+        socket.destroy()
+        resolve(ok)
+      }
+      socket.setTimeout(timeoutMs)
+      socket.once('connect', () => done(true))
+      socket.once('timeout', () => done(false))
+      socket.once('error', () => done(false))
+    })
+  }
+
+  /**
+   * Checks whether the secondary Ollama node (OLLAMA_SECONDARY_HOST) is reachable.
+   * DMs the owner if it remains unreachable for >= 2 hours (at most once per 24h),
+   * and sends a recovery DM when it comes back online.
+   */
+  async _checkSecondaryOllamaHealth () {
+    const host = process.env.OLLAMA_SECONDARY_HOST
+    if (!host) return { status: 'unconfigured' }
+    const port = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
+    const alertAfterMs = parseInt(process.env.SECONDARY_OLLAMA_ALERT_AFTER_MS, 10) || (2 * 60 * 60 * 1000)
+    const repeatCooldownMs = 24 * 60 * 60 * 1000
+
+    const isOnline = await this._probeTcpPort(host, port, 1500)
+    const now = Date.now()
+    const discordClient = this._getDiscordClient()
+    const ownerId = process.env.OWNER_ID
+
+    if (isOnline) {
+      const wasAlerted = Boolean(this._secondaryOllamaState.alertedAt)
+      this._secondaryOllamaState = { downSince: null, alertedAt: null }
+      if (wasAlerted && discordClient?.users?.fetch && ownerId) {
+        const owner = await discordClient.users.fetch(ownerId).catch(() => null)
+        if (owner) {
+          await owner.send(`✅ Secondary Ollama node (\`${host}:${port}\`) is back online.`).catch(() => {})
+        }
+      }
+      return { status: 'online' }
+    }
+
+    if (!this._secondaryOllamaState.downSince) {
+      this._secondaryOllamaState.downSince = now
+      logger.warn(`AgentLoop: Secondary Ollama node (${host}:${port}) unreachable. Tracking downtime...`)
+      return { status: 'down_tracking' }
+    }
+
+    const downMs = now - this._secondaryOllamaState.downSince
+    const shouldAlert = downMs >= alertAfterMs &&
+      (!this._secondaryOllamaState.alertedAt || (now - this._secondaryOllamaState.alertedAt) >= repeatCooldownMs)
+
+    if (shouldAlert) {
+      this._secondaryOllamaState.alertedAt = now
+      const hours = Math.max(1, Math.round(downMs / (60 * 60 * 1000)))
+      logger.warn(`AgentLoop: Secondary Ollama node (${host}:${port}) unreachable for ~${hours}h. Alerting owner.`)
+      if (discordClient?.users?.fetch && ownerId) {
+        const owner = await discordClient.users.fetch(ownerId).catch(() => null)
+        if (owner) {
+          await owner.send(
+            `⚠️ Secondary Ollama node (\`${host}:${port}\`) has been unreachable for ~${hours}h.\n` +
+            'Check Windows sleep/power settings, Ollama startup service, or DHCP IP reservation.'
+          ).catch(() => {})
+        }
+      }
+      return { status: 'alerted', hours }
+    }
+
+    return { status: 'down_waiting', downMs }
   }
 
   /**
@@ -352,11 +438,12 @@ Standard Emojis: 👍, 😂, 🔥, ✨, ❤️, 💯, 🤔, 👎, 🖕, 🤖, �
           const replyToId = parsed.interject.replyToId
           const gifQuery = parsed.interject.gif
 
-          const { BOILERPLATE_SCRUB_REGEX, ID_SCRUB_REGEX } = require('./chat/constants')
+          const { BOILERPLATE_SCRUB_REGEX, ID_SCRUB_REGEX, stripBotPrefix } = require('./chat/constants')
           intercom = intercom
             .replace(BOILERPLATE_SCRUB_REGEX, '')
             .replace(ID_SCRUB_REGEX, '')
             .trim()
+          intercom = stripBotPrefix(intercom).trim()
 
           let gifUrl = null
           if (gifQuery) {
@@ -432,6 +519,12 @@ Standard Emojis: 👍, 😂, 🔥, ✨, ❤️, 💯, 🤔, 👎, 🖕, 🤖, �
       return
     }
 
+    const { hasAnyChannelInFlight } = require('./inFlightChannels')
+    if (typeof hasAnyChannelInFlight === 'function' && hasAnyChannelInFlight()) {
+      logger.info('AgentLoop: Interactive command currently in flight — skipping background evaluation.')
+      return
+    }
+
     // ── Build context ──────────────────────────────────────────────────────
     const now = new Date().toLocaleString('en-US', { timeZoneName: 'short' })
     const memorySummary = agentMemory.getSummary(null, 800) || 'Empty'
@@ -458,7 +551,7 @@ Standard Emojis: 👍, 😂, 🔥, ✨, ❤️, 💯, 🤔, 👎, 🖕, 🤖, �
     let telemetrySummary = 'No recent command errors.'
     try {
       const telemetry = require('./telemetry')
-      const errors = telemetry.getRecentLogs({ limit: 6, status: 'error' })
+      const errors = telemetry.getRecentLogs({ limit: 6, status: 'error', maxAgeMs: 15 * 60 * 1000 })
       if (errors && errors.length > 0) {
         telemetrySummary = errors.map(e => `  - [${e.timestamp}] ${e.type} "${e.commandName}": ${e.error || 'Failed'}`).join('\n')
       }
@@ -501,6 +594,16 @@ Standard Emojis: 👍, 😂, 🔥, ✨, ❤️, 💯, 🤔, 👎, 🖕, 🤖, �
     if (!options.force && !hasErrors && !hasRepairs) {
       logger.info('AgentLoop: System healthy, no active errors or pending repairs. Skipping autonomous LLM query.')
       return
+    }
+
+    if (hasErrors && !hasRepairs && !options.force) {
+      const lastErrorEvalKey = 'agent_loop.last_error_eval'
+      const lastEval = agentMemory.get(lastErrorEvalKey, null)
+      if (lastEval && (Date.now() - Number(lastEval) < 30 * 60 * 1000)) {
+        logger.info('AgentLoop: Recent errors already evaluated within the last 30 minutes. Skipping autonomous LLM query.')
+        return
+      }
+      agentMemory.set(lastErrorEvalKey, String(Date.now()), 1, null)
     }
 
     const actionExecutor = require('./ActionExecutor')
@@ -587,9 +690,11 @@ Reason: Recording health check timestamp for diagnostics.`
     }
 
     const content = result?.message?.content?.trim() || ''
-    logger.info(`AgentLoop: Response (first 120 chars): "${content.substring(0, 120)}"`)
+    const nativeCalls = result?.message?.tool_calls
+    const hasNativeCalls = Array.isArray(nativeCalls) && nativeCalls.length > 0
+    logger.info(`AgentLoop: Response (first 120 chars): "${content.substring(0, 120)}"${hasNativeCalls ? ` [${nativeCalls.length} native tool_calls]` : ''}`)
 
-    if (!content || content.startsWith('NOOP')) {
+    if (!hasNativeCalls && (!content || content.startsWith('NOOP'))) {
       logger.info('AgentLoop: NOOP — no action taken.')
       return
     }
@@ -598,8 +703,7 @@ Reason: Recording health check timestamp for diagnostics.`
     let cmdData = null
 
     // 1. Native tool_calls
-    const nativeCalls = result?.message?.tool_calls
-    if (Array.isArray(nativeCalls) && nativeCalls.length > 0) {
+    if (hasNativeCalls) {
       const tc = nativeCalls[0]
       const fn = tc.function || tc
       const name = (fn.name || tc.name || '').trim().toLowerCase()
@@ -625,20 +729,6 @@ Reason: Recording health check timestamp for diagnostics.`
           }
         }
       } catch (_) {}
-    }
-
-    // 3. RUN_COMMAND tag fallback
-    if (!cmdData) {
-      const commandMatch = content.match(/<<<RUN_COMMAND:\s*([\s\S]*?)>>>/)
-      if (commandMatch) {
-        try {
-          const rawJson = commandMatch[1].trim()
-          const firstBrace = rawJson.indexOf('{')
-          if (firstBrace !== -1) {
-            cmdData = JSON.parse(jsonrepair(rawJson.substring(firstBrace)))
-          }
-        } catch (_) {}
-      }
     }
 
     if (!cmdData || (!cmdData.command && !cmdData.name)) {

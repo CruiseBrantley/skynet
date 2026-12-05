@@ -146,4 +146,65 @@ describe("MalClient - MyAnimeList v2 API Integration", () => {
       })
     )
   })
+
+  test("getValidToken with forceRefresh forces refresh even when not expired", async () => {
+    malClient._saveAuth({
+      access_token: "existing_token",
+      refresh_token: "mock_refresh_token",
+      expires_at: Date.now() + 1000000
+    })
+
+    axios.post.mockResolvedValueOnce({
+      data: {
+        access_token: "newly_refreshed_token",
+        refresh_token: "new_mock_refresh_token",
+        expires_in: 2678400
+      }
+    })
+
+    const token = await malClient.getValidToken(true)
+    expect(token).toBe("newly_refreshed_token")
+    expect(axios.post).toHaveBeenCalledTimes(1)
+  })
+
+  test("addAnime automatically refreshes token and retries on 401 Unauthorized", async () => {
+    malClient._saveAuth({
+      access_token: "stale_token",
+      refresh_token: "valid_refresh_token",
+      expires_at: Date.now() + 1000000
+    })
+
+    // First attempt fails with 401
+    const err401 = new Error("Request failed with status code 401")
+    err401.response = { status: 401 }
+    axios.put.mockRejectedValueOnce(err401)
+
+    // Token refresh request
+    axios.post.mockResolvedValueOnce({
+      data: {
+        access_token: "refreshed_token_after_401",
+        refresh_token: "valid_refresh_token",
+        expires_in: 2678400
+      }
+    })
+
+    // Second attempt succeeds with new token
+    axios.put.mockResolvedValueOnce({
+      data: { status: "watching", score: 0 }
+    })
+
+    const result = await malClient.addAnime(63367, { status: "watching" })
+    expect(result.success).toBe(true)
+    expect(axios.put).toHaveBeenCalledTimes(2)
+    expect(axios.post).toHaveBeenCalledTimes(1)
+    expect(axios.put).toHaveBeenLastCalledWith(
+      "https://api.myanimelist.net/v2/anime/63367/my_list_status",
+      "status=watching",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: "Bearer refreshed_token_after_401"
+        })
+      })
+    )
+  })
 })

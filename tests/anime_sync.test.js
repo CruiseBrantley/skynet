@@ -1175,6 +1175,134 @@ describe('anime_sync action', () => {
         expect(result).toContain('A Wild Last Boss Appeared! Season 2')
         expect(result).toContain('Added to Calendar')
       })
+
+      test('detectWatchlistSequels suppresses already-notified sequels from StateStore', async () => {
+        const stateStore = require('../util/StateStore')
+        jest.spyOn(stateStore, 'get').mockImplementation((key, def) => {
+          if (key === 'anime_sync_notified_sequels') return [63140]
+          return def
+        })
+
+        const malItems = [
+          { anime_id: 52034, anime_title: 'A Wild Last Boss Appeared!', status: 2 }
+        ]
+
+        axios.post.mockResolvedValueOnce({
+          data: {
+            data: {
+              Page: {
+                media: [
+                  {
+                    id: 140001,
+                    idMal: 52034,
+                    title: { english: 'A Wild Last Boss Appeared!', romaji: 'Yasei no Last Boss' },
+                    relations: {
+                      edges: [
+                        {
+                          relationType: 'SEQUEL',
+                          node: {
+                            id: 150002,
+                            idMal: 63140, // Already in StateStore notified list
+                            type: 'ANIME',
+                            format: 'TV',
+                            status: 'RELEASING',
+                            title: { english: 'A Wild Last Boss Appeared! Season 2', romaji: 'Yasei no Last Boss S2' }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        })
+
+        const results = await animeSync.detectWatchlistSequels(malItems)
+        expect(results).toHaveLength(0)
+      })
+
+      test('detectWatchlistSequels suppresses sequels already scheduled on calendar', async () => {
+        const stateStore = require('../util/StateStore')
+        jest.spyOn(stateStore, 'get').mockReturnValue([])
+
+        const malItems = [
+          { anime_id: 52034, anime_title: 'A Wild Last Boss Appeared!', status: 2 }
+        ]
+
+        axios.post.mockResolvedValueOnce({
+          data: {
+            data: {
+              Page: {
+                media: [
+                  {
+                    id: 140001,
+                    idMal: 52034,
+                    title: { english: 'A Wild Last Boss Appeared!', romaji: 'Yasei no Last Boss' },
+                    relations: {
+                      edges: [
+                        {
+                          relationType: 'SEQUEL',
+                          node: {
+                            id: 150002,
+                            idMal: 63140,
+                            type: 'ANIME',
+                            format: 'TV',
+                            status: 'RELEASING',
+                            title: { english: 'A Wild Last Boss Appeared! Season 2', romaji: 'Yasei no Last Boss S2' }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        })
+
+        const results = await animeSync.detectWatchlistSequels(malItems, {
+          existingCalendarEvents: [
+            {
+              id: 'event_1',
+              summary: 'A Wild Last Boss Appeared! Season 2',
+              extendedProperties: { private: { idMal: 63140 } }
+            }
+          ]
+        })
+
+        expect(results).toHaveLength(0)
+      })
+
+      test('sync_watchlist operates silently and sends no Discord message when no significant updates', async () => {
+        const stateStore = require('../util/StateStore')
+        jest.spyOn(stateStore, 'get').mockReturnValue([63367])
+
+        jest.spyOn(animeSync, 'fetchMalList').mockResolvedValueOnce([
+          {
+            anime_id: 30694,
+            anime_title: 'Dragon Ball Super',
+            anime_airing_status: 2,
+            status: 2
+          }
+        ])
+
+        jest.spyOn(animeSync, 'detectWatchlistSequels').mockResolvedValueOnce([])
+
+        jest.spyOn(googleCalendar, 'getAccessToken').mockResolvedValue('token')
+        jest.spyOn(googleCalendar, 'resolveCalendar').mockResolvedValue({ id: 'cal_id', summary: 'Anime Release', accessRole: 'writer' })
+        axios.get.mockResolvedValueOnce({ data: { items: [] } })
+
+        const mockChannel = { send: jest.fn().mockResolvedValue({}) }
+
+        const result = await animeSync.execute({}, mockChannel, {
+          operation: 'sync_watchlist',
+          username: 'skynetanimelist'
+        }, { isOwner: true, isScheduled: true })
+
+        expect(result).toContain('Anime sync completed silently')
+        expect(mockChannel.send).not.toHaveBeenCalled()
+      })
     })
   })
 })

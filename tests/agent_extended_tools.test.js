@@ -82,6 +82,7 @@ describe('Agent Extended Tools Suite (Identified Gaps)', () => {
 
       expect(result.success).toBe(false)
       expect(result.status).toBe(404)
+      expect(result.error).toContain('HTTP 404')
     })
 
     test('handles network failure', async () => {

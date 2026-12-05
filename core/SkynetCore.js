@@ -12,6 +12,7 @@ const agentScheduler = require('../util/AgentScheduler')
 const InstanceGuardian = require('../util/InstanceGuardian')
 const setupConfigSync = require('../util/configSync')
 const conversationStore = require('./conversationStore')
+const gameServerWatchdog = require('../util/gameServerWatchdog')
 
 class SkynetCore {
   constructor ({ botName = 'Skynet', commandsDir = null, isDaemon = false } = {}) {
@@ -66,6 +67,12 @@ class SkynetCore {
         this.guardian.init().catch(e => logger.warn(`InstanceGuardian init warning: ${e.message}`))
       } catch (e) {
         logger.warn(`InstanceGuardian init error: ${e.message}`)
+      }
+
+      try {
+        gameServerWatchdog.startWatchdog(this)
+      } catch (e) {
+        logger.warn(`gameServerWatchdog init error: ${e.message}`)
       }
     }
 

@@ -134,5 +134,63 @@ describe('Reply Context & Channel History Awareness', () => {
       expect(userPrompt).toBeDefined()
       expect(userPrompt.content).toContain('[Replying to @Gamer: "Check out this screenshot"]')
     })
+
+    test('reuses fetched channel messages and cached guild channels without duplicate REST calls', async () => {
+      const channelId = `test-chan-dedup-fetch-${Date.now()}`
+      const msgMap = new Map([
+        ['m1', {
+          id: 'm1',
+          content: 'Previous message in channel',
+          author: { id: 'u1', username: 'Gamer' },
+          createdAt: new Date(Date.now() - 30000),
+          reactions: { cache: new Map() }
+        }]
+      ])
+      const fetchMessagesSpy = jest.fn().mockResolvedValue(msgMap)
+      const fetchChannelsSpy = jest.fn().mockResolvedValue(new Map())
+      const cachedChannels = new Map([
+        ['c1', { id: 'c1', name: 'general-chat', isTextBased: () => true }]
+      ])
+
+      const mockInteraction = {
+        id: 'msg-current',
+        channelId,
+        guildId: 'guild-1',
+        guild: {
+          channels: {
+            cache: cachedChannels,
+            fetch: fetchChannelsSpy
+          },
+          emojis: {
+            cache: new Map()
+          }
+        },
+        channel: {
+          id: channelId,
+          name: 'general-chat',
+          messages: {
+            fetch: fetchMessagesSpy
+          },
+          send: jest.fn().mockResolvedValue({})
+        },
+        client: {
+          user: { id: 'bot-1' },
+          commands: new Map(),
+          users: { cache: new Map() }
+        },
+        user: { id: 'u2', username: 'Cruise' },
+        member: { nickname: 'Sirian' },
+        options: {
+          getString: jest.fn().mockReturnValue('Hello there'),
+          getAttachment: jest.fn()
+        },
+        deferReply: jest.fn().mockResolvedValue(null),
+        editReply: jest.fn().mockResolvedValue(null)
+      }
+
+      await chatCommand.execute(mockInteraction, {})
+      expect(fetchMessagesSpy).toHaveBeenCalledTimes(1)
+      expect(fetchChannelsSpy).not.toHaveBeenCalled()
+    })
   })
 })

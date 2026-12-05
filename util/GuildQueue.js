@@ -1,4 +1,5 @@
 const playVideo = require('./playVideo')
+const { TEMP_DIR } = require('./paths')
 const logger = require('../logger')
 const fs = require('fs')
 const path = require('path')
@@ -248,7 +249,23 @@ class GuildQueue {
     const videoId = playVideo.extractVideoId(this.currentTrack.url)
     if (!videoId) return
 
-    const filePath = path.join('/Users/cruise/git/skynet/temp_music', `${videoId}.opus`)
+    if (fs.existsSync(TEMP_DIR) && typeof fs.readdirSync === 'function') {
+      try {
+        const leftoverFiles = fs.readdirSync(TEMP_DIR).filter(f => f.startsWith(`${videoId}.`))
+        for (const file of leftoverFiles) {
+          const fullPath = path.join(TEMP_DIR, file)
+          try {
+            fs.unlinkSync(fullPath)
+            logger.info(`Cleaned up temp file: ${file}`)
+          } catch (err) {
+            logger.warn(`Failed to cleanup temp file ${fullPath}: ${err.message}`)
+          }
+        }
+        return
+      } catch (_) {}
+    }
+
+    const filePath = path.join(TEMP_DIR, `${videoId}.opus`)
     if (fs.existsSync(filePath)) {
       try {
         fs.unlinkSync(filePath)
@@ -296,8 +313,13 @@ class GuildQueue {
       const videoId = youtube.extractVideoId(this.currentTrack.url)
       const cached = videoId ? youtube.cache.get(videoId) : null
 
+      const endSeconds = (Number.isFinite(this.currentTrack.endSeconds) && this.currentTrack.endSeconds > targetSeconds)
+        ? this.currentTrack.endSeconds
+        : null
+
       const resource = await playVideo(this.currentTrack.url, {
         seekSeconds: targetSeconds,
+        ...(endSeconds !== null ? { endSeconds } : {}),
         bitrate: this.bitrate,
         loudnorm: cached?.loudnorm || null
       })
@@ -322,7 +344,8 @@ class GuildQueue {
      * @returns {Promise<boolean>}
      */
   async restart () {
-    return this.seek(0)
+    const startSec = Number.isFinite(this.currentTrack?.startSeconds) ? Math.max(0, this.currentTrack.startSeconds) : 0
+    return this.seek(startSec)
   }
 
   /**
@@ -455,13 +478,23 @@ class GuildQueue {
     }
 
     try {
-      const resource = await playVideo(this.currentTrack.url, {
+      const startSeconds = Number.isFinite(this.currentTrack.startSeconds) ? Math.max(0, this.currentTrack.startSeconds) : 0
+      const endSeconds = (Number.isFinite(this.currentTrack.endSeconds) && this.currentTrack.endSeconds > startSeconds)
+        ? this.currentTrack.endSeconds
+        : null
+
+      const playOpts = {
         bitrate: this.bitrate,
         loudnorm: cached?.loudnorm || null
-      })
+      }
+      if (startSeconds > 0) playOpts.seekSeconds = startSeconds
+      if (endSeconds !== null) playOpts.endSeconds = endSeconds
+
+      const resource = await playVideo(this.currentTrack.url, playOpts)
       if (resource.volume) {
         resource.volume.setVolume(this.volume * 0.075)
       }
+      this._seekOffsetMs = startSeconds * 1000
       this.player.play(resource)
       logger.info(`Now playing in ${this.guildId}: ${track.title || track.url}`)
 
@@ -469,7 +502,12 @@ class GuildQueue {
       if (videoId) {
         const updatedCached = youtube.cache.get(videoId)
         if (updatedCached) {
-          this.currentTrack = { ...this.currentTrack, ...updatedCached }
+          this.currentTrack = {
+            ...this.currentTrack,
+            ...updatedCached,
+            ...(Number.isFinite(track.startSeconds) ? { startSeconds: track.startSeconds } : {}),
+            ...(Number.isFinite(track.endSeconds) ? { endSeconds: track.endSeconds } : {})
+          }
           if (this.currentTrack.durationSeconds) {
             logger.info(`Enriched ${track.title} with duration: ${this.currentTrack.durationSeconds}s`)
           }

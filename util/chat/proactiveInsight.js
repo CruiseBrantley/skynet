@@ -92,7 +92,7 @@ function storeInsight (id, content, teaser) {
     createdAt: Date.now()
   }
   insightStore.set(id, item)
-  queueSave()
+  saveToDisk()
   return item
 }
 
@@ -102,7 +102,11 @@ function storeInsight (id, content, teaser) {
  * @returns {object|null}
  */
 function getInsight (id) {
-  const item = insightStore.get(id)
+  let item = insightStore.get(id)
+  if (!item) {
+    loadFromDisk()
+    item = insightStore.get(id)
+  }
   if (!item) return null
   if (Date.now() - item.createdAt > INSIGHT_TTL_MS) {
     insightStore.delete(id)
@@ -188,9 +192,10 @@ NONE`
       '/api/generate',
       {
         prompt,
+        think: false,
         options: {
           temperature: 0.1,
-          num_predict: 350
+          num_predict: 500
         }
       },
       0

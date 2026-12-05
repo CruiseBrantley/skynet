@@ -13,9 +13,14 @@ const COOKIE_FILE = path.join(PROJECT_ROOT, 'youtube_cookies.txt')
 // 1. Resolve yt-dlp path
 // Strategy: Check local venv first, then system path
 let resolvedYtDlp = 'yt-dlp'
+let ytDlpUpdateCmd = 'yt-dlp -U'
 const localVenvYtDlp = path.join(PROJECT_ROOT, 'tts_engine/piper_venv/bin/yt-dlp')
+const localVenvPip = path.join(PROJECT_ROOT, 'tts_engine/piper_venv/bin/pip')
 if (fs.existsSync(localVenvYtDlp)) {
   resolvedYtDlp = localVenvYtDlp
+  ytDlpUpdateCmd = fs.existsSync(localVenvPip)
+    ? `${localVenvPip} install --upgrade yt-dlp`
+    : `${localVenvYtDlp} -U`
 }
 
 // 2. Resolve ffmpeg path
@@ -31,5 +36,6 @@ module.exports = {
   TEMP_DIR,
   COOKIE_FILE,
   YT_DLP: resolvedYtDlp,
+  YT_DLP_UPDATE_CMD: ytDlpUpdateCmd,
   FFMPEG: resolvedFfmpeg
 }

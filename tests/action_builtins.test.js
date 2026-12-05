@@ -368,4 +368,33 @@ describe('Built-in Actions', () => {
       expect(mContext.editReply).toHaveBeenCalled()
     })
   })
+
+  // ─── audit_memories ───────────────────────────────────────────────────────
+
+  describe('audit_memories', () => {
+    const auditAction = require('../util/actions/audit_memories')
+    const agentMemory = require('../util/AgentMemory')
+
+    test('audits memories including server and behavior categories across all scopes', async () => {
+      jest.spyOn(agentMemory, 'getAll').mockReturnValue({
+        'user.preferred_name': { value: 'Sirian', ttlDays: -1 },
+        'server.proactive.presence': { value: 'true', ttlDays: -1, guildId: 'guild-1' },
+        'minesweeper.123': { value: '{}', ttlDays: 30, guildId: null }
+      })
+
+      const res = await auditAction.execute(null, mockChannel, { pruneExpired: false })
+      expect(res.success).toBe(true)
+      expect(res.total).toBe(3)
+      expect(res.permanentCount).toBe(2)
+      expect(res.ttlCount).toBe(1)
+      expect(res.categories.server).toBe(1)
+      expect(res.categories.user).toBe(1)
+      expect(res.categories.minesweeper).toBe(1)
+      expect(res.report).toContain('**Total Active Memories:** 3')
+      expect(res.report).toContain('**server**: 1 entries')
+      expect(res.report).toContain('minesweeper.123')
+
+      agentMemory.getAll.mockRestore()
+    })
+  })
 })

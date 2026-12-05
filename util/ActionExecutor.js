@@ -692,13 +692,23 @@ ${codeToValidate.split('\n').map(l => '        ' + l).join('\n')}
   }
 
   /**
+     * Check whether an action name corresponds to a protected built-in action.
+     * @param {string} name
+     * @returns {boolean}
+     */
+  isBuiltInAction (name) {
+    if (!name || typeof name !== 'string') return false
+    return fs.existsSync(path.join(BUILTIN_DIR, `${name}.js`))
+  }
+
+  /**
      * Delete a custom AI-generated action by name.
      * Built-ins cannot be deleted.
      * @param {string} name
      * @returns {{ success: boolean, error?: string }}
      */
   deleteAction (name) {
-    if (fs.existsSync(path.join(BUILTIN_DIR, `${name}.js`))) {
+    if (this.isBuiltInAction(name)) {
       return { success: false, error: `"${name}" is a built-in action and cannot be deleted.` }
     }
     const filePath = path.join(CUSTOM_DIR, `${name}.js`)

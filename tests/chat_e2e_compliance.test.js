@@ -90,8 +90,8 @@ describe('Chat E2E Compliance and Guardrails', () => {
     // Check system prompt is first
     expect(messages[0].role).toBe('system')
 
-    // Remaining messages should be capped at 20 plus system = 21
-    expect(messages.length).toBeLessThanOrEqual(21)
+    // Remaining messages should be capped at 50 plus system = 51
+    expect(messages.length).toBeLessThanOrEqual(51)
 
     // Verify alternating pattern (each message role should differ from the next)
     for (let i = 1; i < messages.length - 1; i++) {

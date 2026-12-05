@@ -466,5 +466,49 @@ describe('WorkflowEngine & Multi-Step Pipelines', () => {
 
     actionExecutor.executeAction.mockRestore()
   })
+
+  test('extractPatchSummary isolates new patch changes and strips previous patches and cadence boilerplate', () => {
+    const { extractPatchSummary } = workflowEngine.constructor
+
+    const multiPatchDoc = `Based on the retrieved sources, here are the key technical facts and details regarding the latest League of Legends patch notes:
+
+*   **Latest Patch Version:** Patch 26.21 is the most recent update listed.
+*   **Release Date:** October 20, 2026.
+*   **Key Content Highlights:**
+    *   Introduction of "True Damage" updates.
+    *   Updates across multiple game modes: Summoner’s Rift, Mayhem, Classic, and Arena.
+    *   Specific champion adjustments include nerfs to Caitlyn and Yone, buffs to unspecified champions, and adjustments to Varus.
+    *   Major item updates.
+*   **Previous Patch Context (Patch 26.20):**
+    *   **Release Date:** October 6, 2026.
+    *   **Focus:** "Worlds" patch featuring pro tuning.
+*   **Patch Cadence:** Patches are released bi-weekly (e.g., 26.19 on Sept 22, 26.18 on Sept 9).
+
+**Sources:**
+*   [Web Result: LoL 26.21 patch notes](https://dotesports.com/lol-patch-26-21-notes)`
+
+    const summary = extractPatchSummary(multiPatchDoc, '26.21')
+    expect(summary).toContain('Key Content Highlights')
+    expect(summary).toContain('Introduction of "True Damage" updates')
+    expect(summary).toContain('Specific champion adjustments')
+    expect(summary).not.toContain('Previous Patch Context')
+    expect(summary).not.toContain('Patch 26.20')
+    expect(summary).not.toContain('Patch Cadence')
+    expect(summary).not.toContain('26.19 on Sept 22')
+    expect(summary).not.toContain('Sources:')
+    expect(summary).not.toContain('dotesports.com')
+  })
+
+  test('extractVersionOrPatch rejects PBE preview patches even when prefixed with "currently"', () => {
+    const { extractVersionOrPatch } = workflowEngine.constructor
+
+    const pbeDoc = `* **Patch 26.20 (Worlds Patch):** Released on October 6, 2026; features pro tuning for competitive play.
+* **Patch 26.21:** Released on October 20, 2026; introduces "True Damage" mechanics and updates.
+* **Patch 26.22:** Currently in preview on the PBE test server as of late October 2026; includes changes to ARAM Mayhem, Arena, and Teamfight Tactics (TFT).
+* **Patch 26.18:** Released on September 9, 2026; provides buffs to Ekko, Kassadin.`
+
+    // Should return 26.21 as the highest released live patch, NOT 26.22 which is in PBE preview
+    expect(extractVersionOrPatch(pbeDoc)).toBe('26.21')
+  })
 })
 

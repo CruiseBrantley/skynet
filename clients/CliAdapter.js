@@ -3,6 +3,7 @@ const IClientAdapter = require('../interfaces/IClientAdapter')
 const NormalizedInteraction = require('../interfaces/NormalizedInteraction')
 const conversationStore = require('../core/conversationStore')
 const { getBasePrompt } = require('../util/systemPrompt')
+const { stripBotPrefix } = require('../util/chat/constants')
 const logger = require('../logger')
 
 class CliAdapter extends IClientAdapter {
@@ -104,10 +105,14 @@ class CliAdapter extends IClientAdapter {
         const channelHistory = {
           messages: [
             { role: 'system', content: getBasePrompt() },
-            ...storedHistory.map(m => ({
-              role: m.role || 'user',
-              content: m.author ? `@${m.author}: ${m.content}` : m.content
-            })),
+            ...storedHistory.map(m => {
+              const isAssistant = m.role === 'assistant'
+              const clean = isAssistant ? stripBotPrefix(m.content, this.core?.botName || 'Skynet').trim() : m.content
+              return {
+                role: m.role || 'user',
+                content: isAssistant ? clean : (m.author ? `@${m.author}: ${clean}` : clean)
+              }
+            }),
             { role: 'user', content: `@${process.env.OWNER_NAME || 'Sirian'}: ${input}` }
           ]
         }

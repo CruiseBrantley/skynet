@@ -69,6 +69,13 @@ module.exports = {
           }))
         }
 
+        const embeds = Array.isArray(msg.embeds) && msg.embeds.length > 0
+          ? msg.embeds.map(e => ({
+            title: e.title || null,
+            description: e.description ? e.description.slice(0, 300) : null
+          }))
+          : []
+
         return {
           id: msg.id,
           author: {
@@ -79,7 +86,8 @@ module.exports = {
           content: msg.content || '',
           createdAt: createdAtIso,
           attachments,
-          embedsCount: Array.isArray(msg.embeds) ? msg.embeds.length : 0
+          embedsCount: embeds.length,
+          ...(embeds.length > 0 ? { embeds } : {})
         }
       })
 

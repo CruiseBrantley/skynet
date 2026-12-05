@@ -1,6 +1,7 @@
 const axios = require('axios')
 const logger = require('../../logger')
 const googleCalendar = require('./google_calendar')
+const stateStore = require('../StateStore')
 
 const ANILIST_API = 'https://graphql.anilist.co'
 const JIKAN_API_BASE = 'https://api.jikan.moe/v4'
@@ -156,6 +157,74 @@ async function getAnimeDetails (title, idMal = null) {
       }
       logger.warn(`anime_sync: AniList query failed for "${title || idMal}": ${err.message}`)
       break
+    }
+  }
+
+  // Fallback to AniList Page search by base franchise title if subtitle/arc query yielded no media
+  if (!media && title && (title.includes(':') || title.includes(' - '))) {
+    const baseTitle = title.split(/[:-]/)[0].trim()
+    if (baseTitle && baseTitle.length >= 3 && baseTitle.toLowerCase() !== title.toLowerCase().trim()) {
+      try {
+        const pageQuery = `
+          query ($search: String) {
+            Page (page: 1, perPage: 10) {
+              media (search: $search, type: ANIME) {
+                id
+                idMal
+                title {
+                  romaji
+                  english
+                  native
+                }
+                status
+                episodes
+                format
+                nextAiringEpisode {
+                  airingAt
+                  timeUntilAiring
+                  episode
+                }
+                startDate {
+                  year
+                  month
+                  day
+                }
+                endDate {
+                  year
+                  month
+                  day
+                }
+                externalLinks {
+                  site
+                  url
+                  language
+                }
+              }
+            }
+          }
+        `
+        const pageRes = await axios.post(
+          ANILIST_API,
+          { query: pageQuery, variables: { search: baseTitle } },
+          { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
+        )
+        const candidates = pageRes.data?.data?.Page?.media || []
+        const subtitlePart = title.slice(baseTitle.length).toLowerCase().replace(/[^a-z0-9]/g, ' ')
+        const subWords = subtitlePart.split(/\s+/).filter(w => w.length >= 3)
+        let best = candidates.find(c => {
+          const cEng = (c.title?.english || '').toLowerCase()
+          const cRom = (c.title?.romaji || '').toLowerCase()
+          return subWords.some(w => cEng.includes(w) || cRom.includes(w))
+        })
+        if (!best) {
+          best = candidates.find(c => c.status === 'RELEASING' || c.status === 'NOT_YET_RELEASED')
+        }
+        if (best) {
+          media = best
+        }
+      } catch (pageErr) {
+        logger.warn(`anime_sync: AniList Page fallback failed for "${baseTitle}": ${pageErr.message}`)
+      }
     }
   }
 
@@ -1002,7 +1071,7 @@ function calculateSeriesEndDate (media, startDate, episodeCountOverride) {
  * Recursively walks SEQUEL relation edges to discover upcoming or releasing sequels
  * across multi-hop chains (e.g. Season 1 [Finished] -> Season 2 [Finished] -> Season 3 [Upcoming]).
  */
-function traverseSequels (parentMedia, currentEdge, detectedSequels, existingMalIds, validFormats, visitedMalIds) {
+function traverseSequels (parentMedia, currentEdge, detectedSequels, existingMalIds, validFormats, visitedMalIds, options = {}) {
   if (currentEdge.relationType !== 'SEQUEL') return
   const node = currentEdge.node
   if (!node || node.type !== 'ANIME' || !node.idMal) return
@@ -1017,22 +1086,36 @@ function traverseSequels (parentMedia, currentEdge, detectedSequels, existingMal
       if (!node.format || validFormats.includes(node.format.toUpperCase())) {
         const canonicalTitle = node.title?.english || node.title?.romaji
         if (canonicalTitle && !isDubEntry(canonicalTitle)) {
-          const parentTitle = parentMedia.title?.english || parentMedia.title?.romaji || `MAL ID ${parentMedia.idMal}`
-          const targetStatus = node.status === 'RELEASING' ? 'watching' : 'plan_to_watch'
+          const notifiedSequelIds = options.notifiedSequelIds || new Set()
+          const existingCalendarEvents = options.existingCalendarEvents || []
+          const existingCalendarTitles = options.existingCalendarTitles || []
 
-          existingMalIds.add(sequelMalId)
-          detectedSequels.push({
-            parentMalId: parentMedia.idMal,
-            parentTitle,
-            idMal: sequelMalId,
-            title: canonicalTitle,
-            romajiTitle: node.title?.romaji,
-            status: node.status,
-            format: node.format,
-            nextAiringEpisode: node.nextAiringEpisode,
-            startDate: node.startDate,
-            targetMalStatus: targetStatus
-          })
+          const isAlreadyNotified = notifiedSequelIds.has(sequelMalId)
+          const isAlreadyOnCalendar = existingCalendarEvents.some(e => extractMalIdFromEvent(e) === sequelMalId) ||
+            isTitleOnCalendar(canonicalTitle, existingCalendarTitles) ||
+            (node.title?.romaji && isTitleOnCalendar(node.title.romaji, existingCalendarTitles))
+
+          if (isAlreadyNotified || isAlreadyOnCalendar) {
+            existingMalIds.add(sequelMalId)
+            notifiedSequelIds.add(sequelMalId)
+          } else {
+            const parentTitle = parentMedia.title?.english || parentMedia.title?.romaji || `MAL ID ${parentMedia.idMal}`
+            const targetStatus = node.status === 'RELEASING' ? 'watching' : 'plan_to_watch'
+
+            existingMalIds.add(sequelMalId)
+            detectedSequels.push({
+              parentMalId: parentMedia.idMal,
+              parentTitle,
+              idMal: sequelMalId,
+              title: canonicalTitle,
+              romajiTitle: node.title?.romaji,
+              status: node.status,
+              format: node.format,
+              nextAiringEpisode: node.nextAiringEpisode,
+              startDate: node.startDate,
+              targetMalStatus: targetStatus
+            })
+          }
         }
       }
     }
@@ -1041,7 +1124,7 @@ function traverseSequels (parentMedia, currentEdge, detectedSequels, existingMal
   // Recurse down nested relations (for multi-hop sequels across finished seasons)
   if (node.relations?.edges && Array.isArray(node.relations.edges)) {
     for (const nestedEdge of node.relations.edges) {
-      traverseSequels(node, nestedEdge, detectedSequels, existingMalIds, validFormats, visitedMalIds)
+      traverseSequels(node, nestedEdge, detectedSequels, existingMalIds, validFormats, visitedMalIds, options)
     }
   }
 }
@@ -1054,7 +1137,7 @@ function traverseSequels (parentMedia, currentEdge, detectedSequels, existingMal
  * Auto-enrolls new sequels to MyAnimeList (if malClient is authenticated) and returns detected items.
  *
  * @param {Array<object>} malItems Full MyAnimeList watchlist entries
- * @param {object} options Options: { dryRun, batchSize }
+ * @param {object} options Options: { dryRun, batchSize, existingCalendarEvents, existingCalendarTitles }
  * @returns {Promise<Array<object>>} List of newly detected and enrolled sequels
  */
 async function detectWatchlistSequels (malItems, options = {}) {
@@ -1067,6 +1150,19 @@ async function detectWatchlistSequels (malItems, options = {}) {
   const existingMalIds = new Set(
     malItems.map(i => parseInt(i.anime_id, 10)).filter(id => !isNaN(id) && id > 0)
   )
+
+  // 1b. Load previously notified/processed sequel MAL IDs from StateStore to prevent daily spam
+  const notifiedSequelIds = new Set(
+    (stateStore.get('anime_sync_notified_sequels', []) || []).map(id => parseInt(id, 10)).filter(id => !isNaN(id) && id > 0)
+  )
+  const existingCalendarEvents = Array.isArray(options.existingCalendarEvents) ? options.existingCalendarEvents : []
+  const existingCalendarTitles = Array.isArray(options.existingCalendarTitles) ? options.existingCalendarTitles : existingCalendarEvents.map(e => e.summary).filter(Boolean)
+
+  const traverseOptions = {
+    notifiedSequelIds,
+    existingCalendarEvents,
+    existingCalendarTitles
+  }
 
   // 2. Filter candidates: only series user is watching (1), completed (2), on hold (3), or planning (6).
   // Exclude dropped series (4) and dub releases.
@@ -1206,7 +1302,7 @@ async function detectWatchlistSequels (malItems, options = {}) {
       const edges = parent.relations?.edges || []
       const visitedMalIds = new Set([parent.idMal])
       for (const edge of edges) {
-        traverseSequels(parent, edge, detectedSequels, existingMalIds, validFormats, visitedMalIds)
+        traverseSequels(parent, edge, detectedSequels, existingMalIds, validFormats, visitedMalIds, traverseOptions)
       }
     }
 
@@ -1238,6 +1334,15 @@ async function detectWatchlistSequels (malItems, options = {}) {
       ...sequel,
       enrolledOnMal
     })
+  }
+
+  // 4. Save newly detected sequels into StateStore so they are never announced again on subsequent runs
+  if (!dryRun && detectedSequels.length > 0) {
+    const updatedNotified = new Set(notifiedSequelIds)
+    for (const s of detectedSequels) {
+      if (s.idMal) updatedNotified.add(s.idMal)
+    }
+    stateStore.set('anime_sync_notified_sequels', Array.from(updatedNotified), { ttlDays: 365 })
   }
 
   return enrolledSequels
@@ -1300,34 +1405,6 @@ module.exports = {
         return `[SYSTEM: MyAnimeList list for "${username}" returned 0 items for status ${statusFilter}.]`
       }
 
-      // Check for new sequels of existing watchlist items unless explicitly skipped
-      let detectedSequels = []
-      if (params.check_sequels !== false) {
-        try {
-          detectedSequels = await module.exports.detectWatchlistSequels(malItems, { dryRun })
-          for (const s of detectedSequels) {
-            malItems.push({
-              anime_id: s.idMal,
-              anime_title: s.romajiTitle || s.title,
-              anime_title_eng: s.title,
-              anime_airing_status: s.status === 'RELEASING' ? 1 : 3,
-              status: s.targetMalStatus === 'watching' ? 1 : 6
-            })
-          }
-        } catch (seqErr) {
-          logger.warn(`anime_sync: Sequel detection pass encountered an error: ${seqErr.message}`)
-        }
-      }
-
-      // Filter strictly for currently airing (anime_airing_status: 1) or upcoming TV series (anime_airing_status: 3)
-      // Never add finished series (anime_airing_status: 2) to the calendar
-      const airingCandidates = malItems.filter(
-        item => item.anime_airing_status === 1 || item.anime_airing_status === 3
-      )
-
-      const limit = parseInt(params.max_items, 10) || 100
-      const toProcess = airingCandidates.slice(0, limit)
-
       // Fetch all existing calendar templates to prevent duplicate additions across any season
       const token = await googleCalendar.getAccessToken()
       const calendar = await googleCalendar.resolveCalendar(calendarTarget)
@@ -1377,6 +1454,38 @@ module.exports = {
       } catch (err) {
         logger.warn(`anime_sync: Failed to fetch full calendar events list: ${err.message}`)
       }
+
+      // Check for new sequels of existing watchlist items unless explicitly skipped
+      let detectedSequels = []
+      if (params.check_sequels !== false) {
+        try {
+          detectedSequels = await module.exports.detectWatchlistSequels(malItems, {
+            dryRun,
+            existingCalendarEvents: activeCalendarEvents,
+            existingCalendarTitles
+          })
+          for (const s of detectedSequels) {
+            malItems.push({
+              anime_id: s.idMal,
+              anime_title: s.romajiTitle || s.title,
+              anime_title_eng: s.title,
+              anime_airing_status: s.status === 'RELEASING' ? 1 : 3,
+              status: s.targetMalStatus === 'watching' ? 1 : 6
+            })
+          }
+        } catch (seqErr) {
+          logger.warn(`anime_sync: Sequel detection pass encountered an error: ${seqErr.message}`)
+        }
+      }
+
+      // Filter strictly for currently airing (anime_airing_status: 1) or upcoming TV series (anime_airing_status: 3)
+      // Never add finished series (anime_airing_status: 2) to the calendar
+      const airingCandidates = malItems.filter(
+        item => item.anime_airing_status === 1 || item.anime_airing_status === 3
+      )
+
+      const limit = parseInt(params.max_items, 10) || 100
+      const toProcess = airingCandidates.slice(0, limit)
 
       const results = []
       const canModifyCalendar = !calendar.accessRole || calendar.accessRole === 'writer' || calendar.accessRole === 'owner'
@@ -1447,10 +1556,43 @@ module.exports = {
             } else {
               endedTruncated.push(event.summary)
             }
-          } else if (media && media.nextAiringEpisode?.airingAt) {
-            const driftRes = await module.exports.detectAndApplyScheduleDrift(calendar.id, event, media, token, dryRun || !canModifyCalendar, existingCalendarEvents)
-            if (driftRes?.updated && driftRes.message) {
-              scheduleShifted.push(driftRes.message)
+          } else if (media) {
+            if (media.nextAiringEpisode?.airingAt) {
+              const driftRes = await module.exports.detectAndApplyScheduleDrift(calendar.id, event, media, token, dryRun || !canModifyCalendar, existingCalendarEvents)
+              if (driftRes?.updated && driftRes.message) {
+                scheduleShifted.push(driftRes.message)
+              }
+            }
+            const hasStreamingTbd = /Streaming TBD/i.test(event.description || '')
+            if (hasStreamingTbd || !event.colorId) {
+              const pInfo = getStreamingPlatformInfo(media)
+              if (pInfo && pInfo.key !== 'unknown') {
+                const targetColorId = pInfo.colorId || googleCalendar.resolveColorId(pInfo.key)
+                let newDesc = (event.description || '').replace(/Streaming TBD/gi, pInfo.name)
+                if (pInfo.url && !newDesc.includes(pInfo.url)) {
+                  newDesc = `${newDesc.trim()}\nWatch on ${pInfo.name}: ${pInfo.url}`.trim()
+                }
+                if (newDesc !== (event.description || '') || (targetColorId && event.colorId !== targetColorId)) {
+                  if (!dryRun && canModifyCalendar) {
+                    const patchBody = {
+                      description: newDesc,
+                      extendedProperties: {
+                        private: {
+                          ...(event.extendedProperties?.private || {}),
+                          streamingPlatform: pInfo.name
+                        }
+                      }
+                    }
+                    if (targetColorId) patchBody.colorId = targetColorId
+                    await axios.patch(
+                      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendar.id)}/events/${encodeURIComponent(event.id)}`,
+                      patchBody,
+                      { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }
+                    )
+                  }
+                  scheduleShifted.push(`- 🎨 **${event.summary}**: Streaming platform updated to ${pInfo.emoji || '📺'} **${pInfo.name}**${dryRun ? ' (DRY RUN)' : ''}`)
+                }
+              }
             }
           }
         } catch (truncErr) {
@@ -1462,7 +1604,7 @@ module.exports = {
         results.push('✨ **New Anime Seasons Detected & Auto-Enrolled:**')
         for (const s of detectedSequels) {
           const statusLabel = s.status === 'RELEASING' ? 'Currently Airing' : 'Upcoming'
-          const malNote = s.enrolledOnMal ? ' (Added to MyAnimeList)' : (dryRun ? ' [Dry Run]' : '')
+          const malNote = s.enrolledOnMal ? ' (Added to MyAnimeList)' : (dryRun ? ' [Dry Run]' : ' (Pending MyAnimeList enrollment)')
           results.push(`- ✨ **${s.title}**: Sequel to *${s.parentTitle}* (MAL ID: ${s.idMal}) [${statusLabel}]${malNote}`)
         }
         results.push('')
@@ -1602,8 +1744,17 @@ module.exports = {
 
       if (context && context.isScheduled && channel && typeof channel.send === 'function') {
         if (hasSignificantUpdates) {
+          let sequelBlock = ''
+          if (detectedSequels.length > 0) {
+            const list = detectedSequels.map(s => {
+              const malNote = s.enrolledOnMal ? '' : ' *(MAL sync pending)*'
+              return `- ✨ **${s.title}** (Sequel to *${s.parentTitle}*)${malNote}`
+            }).join('\n')
+            sequelBlock = `✨ **New Seasons Detected & Enrolled:**\n${list}\n\n`
+          }
+
           const updateText = '🎌 **Anime Watchlist Daily Update**\n\n' +
-            (detectedSequels.length > 0 ? `✨ **New Seasons Detected & Enrolled:**\n${detectedSequels.map(s => `- ✨ **${s.title}** (Sequel to *${s.parentTitle}*)`).join('\n')}\n\n` : '') +
+            sequelBlock +
             (addedToCalendar.length > 0 ? `📅 **New Additions Starting / Scheduled:**\n${addedToCalendar.join('\n')}\n\n` : '') +
             (scheduleShifted.length > 0 ? `🔄 **Broadcast Schedule Shifts:**\n${scheduleShifted.join('\n')}\n\n` : '') +
             (endedTruncated.length > 0 ? `🛑 **Ended Series Future Events Cleared:**\n${endedTruncated.map(t => `- 🛑 **${t}**: Finished airing`).join('\n')}\n` : '')
@@ -1790,7 +1941,7 @@ module.exports = {
           const media = await module.exports.getAnimeDetails(event.summary)
           if (media) {
             const pInfo = getStreamingPlatformInfo(media)
-            if (pInfo && pInfo.key !== 'default') detectedPlatform = pInfo.key
+            if (pInfo && pInfo.key !== 'unknown') detectedPlatform = pInfo.key
           }
         }
 

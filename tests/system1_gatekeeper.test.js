@@ -243,7 +243,7 @@ describe('System1Gatekeeper (Real-time System 1 Sentry)', () => {
       const res = await gatekeeper.evaluateMessage(msg, mockClient, {})
       expect(res).toMatchObject({ action: 'interject', score: 0.92 })
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({
-        state: '[Skynet (bot)]: Would you like me to check the schedule?\n[sirian]: yea'
+        state: '[RECENT CONTEXT]:\n[Skynet (bot)]: Would you like me to check the schedule?\n\n[LATEST MESSAGE TO EVALUATE]:\n[sirian]: yea'
       }))
     })
 
@@ -501,6 +501,158 @@ describe('System1Gatekeeper (Real-time System 1 Sentry)', () => {
 
       const state = gatekeeper.buildEvaluationState(msg, botId)
       expect(state).toContain('[Reactions: 🔥, Bruh (by Skynet)]')
+    })
+
+    test('omits heavy 26-option emoji question from Pass 1 and strictly caps buildEmojiQuestion candidates at 26', async () => {
+      const emojiMap = new Map()
+      for (let i = 0; i < 96; i++) {
+        emojiMap.set(`e${i}`, { name: `custom_${i}`, available: true, managed: false })
+      }
+
+      const msg = {
+        author: { bot: false, id: 'user1' },
+        guildId: 'g1',
+        guild: {
+          emojis: { cache: emojiMap }
+        },
+        channel: { id: 'c1', name: 'general' },
+        content: 'Testing emoji limit on massive guild'
+      }
+
+      let passedQuestions = null
+      jest.spyOn(gatekeeper.client, 'systemOne').mockImplementationOnce(async ({ questions }) => {
+        passedQuestions = questions
+        return {
+          answers: {
+            reaction: { noul: 0.91 },
+            interject: { noul: 0.05 },
+            insight: { noul: 0.05 }
+          }
+        }
+      })
+
+      const res = await gatekeeper.evaluateMessage(msg, mockClient, {})
+      expect(res.action).toBe('react')
+      expect(passedQuestions).toBeDefined()
+      // Pass 1 omits the heavy 26-option emoji question so Stage 2 selectProactiveEmoji handles it
+      expect(passedQuestions.emoji).toBeUndefined()
+
+      // Verify buildEmojiQuestion still strictly caps candidates to at most 26
+      const emojiQuestion = gatekeeper.buildEmojiQuestion(msg, 'c1')
+      const criteriaKeys = Object.keys(emojiQuestion.criteria)
+      expect(criteriaKeys.length).toBeLessThanOrEqual(26)
+      expect(criteriaKeys.length).toBeGreaterThanOrEqual(2)
+    })
+
+    test('coalesces rapid consecutive messages in the same channel so only first and latest are evaluated', async () => {
+      const makeMsg = (id, text) => ({
+        id,
+        author: { bot: false, id: 'user1' },
+        guildId: 'g1',
+        guild: {},
+        channel: { id: 'c-coalesce', name: 'general' },
+        content: text
+      })
+
+      let resolveFirstCall
+      const evaluatedStates = []
+      jest.spyOn(gatekeeper.client, 'systemOne').mockImplementation(({ state }) => {
+        evaluatedStates.push(state)
+        if (evaluatedStates.length === 1) {
+          return new Promise(resolve => {
+            resolveFirstCall = () => resolve({
+              answers: {
+                reaction: { noul: 0.1 },
+                interject: { noul: 0.1 },
+                insight: { noul: 0.1 }
+              }
+            })
+          })
+        }
+        return Promise.resolve({
+          answers: {
+            reaction: { noul: 0.1 },
+            interject: { noul: 0.1 },
+            insight: { noul: 0.1 }
+          }
+        })
+      })
+
+      const p1 = gatekeeper.evaluateMessage(makeMsg('m1', 'first message'), mockClient, {})
+      const p2 = gatekeeper.evaluateMessage(makeMsg('m2', 'second message (superseded)'), mockClient, {})
+      const p3 = gatekeeper.evaluateMessage(makeMsg('m3', 'third message (latest)'), mockClient, {})
+
+      resolveFirstCall()
+      const [res1, res2, res3] = await Promise.all([p1, p2, p3])
+
+      expect(res1.action).toBe('ignore')
+      expect(res2.action).toBe('coalesced')
+      expect(res3.action).toBe('ignore')
+      expect(evaluatedStates).toEqual(['first message', 'third message (latest)'])
+    })
+
+    test('getEffectiveInterjectThreshold lowers threshold during active back-and-forth with Skynet and decays back to base', () => {
+      const botId = 'bot-123'
+      const now = 1_000_000
+
+      // 30 seconds after Skynet spoke -> ~0.575
+      const cacheRecent = new Map([
+        ['m1', { id: 'm1', author: { id: botId, username: 'Skynet' }, content: 'A trick, indeed.', createdTimestamp: now - 30_000 }],
+        ['m2', { id: 'm2', author: { id: 'u1', username: 'sirian' }, content: 'You call that doing a trick?', createdTimestamp: now }]
+      ])
+      const activeThreshold = gatekeeper.getEffectiveInterjectThreshold({
+        id: 'm2',
+        content: 'You call that doing a trick?',
+        createdTimestamp: now,
+        channel: { messages: { cache: cacheRecent } }
+      }, botId)
+      expect(activeThreshold).toBeCloseTo(0.575, 2)
+
+      // 6 minutes after Skynet spoke -> decayed back to 0.80
+      const cacheExpired = new Map([
+        ['m1', { id: 'm1', author: { id: botId, username: 'Skynet' }, content: 'A trick, indeed.', createdTimestamp: now - 360_000 }],
+        ['m2', { id: 'm2', author: { id: 'u1', username: 'sirian' }, content: 'Hello everyone', createdTimestamp: now }]
+      ])
+      const expiredThreshold = gatekeeper.getEffectiveInterjectThreshold({
+        id: 'm2',
+        content: 'Hello everyone',
+        createdTimestamp: now,
+        channel: { messages: { cache: cacheExpired } }
+      }, botId)
+      expect(expiredThreshold).toBe(0.80)
+
+      // Immediately after another human spoke -> stays at 0.80
+      const cacheHumanLast = new Map([
+        ['m1', { id: 'm1', author: { id: 'u2', username: 'KingWaddles' }, content: 'Brb getting food', createdTimestamp: now - 5_000 }],
+        ['m2', { id: 'm2', author: { id: 'u1', username: 'sirian' }, content: 'Sounds good', createdTimestamp: now }]
+      ])
+      const humanLastThreshold = gatekeeper.getEffectiveInterjectThreshold({
+        id: 'm2',
+        content: 'Sounds good',
+        createdTimestamp: now,
+        channel: { messages: { cache: cacheHumanLast } }
+      }, botId)
+      expect(humanLastThreshold).toBe(0.80)
+    })
+
+    test('buildEvaluationState frames recent context and latest message without memory pollution', () => {
+      const botId = 'bot-123'
+      const cache = new Map([
+        ['m1', { id: 'm1', author: { id: botId, username: 'Skynet' }, content: 'A trick, indeed.', createdTimestamp: 1000 }],
+        ['m2', { id: 'm2', author: { id: 'u1', username: 'sirian' }, content: 'You call that doing a trick?', createdTimestamp: 2000 }]
+      ])
+      const state = gatekeeper.buildEvaluationState({
+        id: 'm2',
+        guildId: '111277280432508928',
+        channelId: '111277280432508928',
+        author: { id: 'u1', username: 'sirian' },
+        content: 'You call that doing a trick?',
+        channel: { messages: { cache } }
+      }, botId)
+
+      expect(state).not.toContain('[MEMORY CONTEXT]')
+      expect(state).toContain('[RECENT CONTEXT]:')
+      expect(state).toContain('[LATEST MESSAGE TO EVALUATE]:\n[sirian]: You call that doing a trick?')
     })
   })
 })

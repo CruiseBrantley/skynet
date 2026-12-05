@@ -83,7 +83,11 @@ describe('Chat Batch & De-duplication Safety', () => {
     // AI outputs BOTH commands in the first response
     queryOllamaWithContext.mockResolvedValueOnce({
       message: {
-        content: 'I will do both! \n <<<RUN_COMMAND: {"command": "add_reaction", "emoji": "👍"}>>> \n <<<RUN_COMMAND: {"command": "send_embed", "title": "Pasta"}>>>'
+        content: '',
+        tool_calls: [
+          { function: { name: 'add_reaction', arguments: { emoji: '👍' } } },
+          { function: { name: 'send_embed', arguments: { title: 'Pasta' } } }
+        ]
       }
     })
 
@@ -110,12 +114,12 @@ describe('Chat Batch & De-duplication Safety', () => {
   test('De-duplication: Should reject a command if it is repeated in a followup with the exact same JSON', async () => {
     // AI outputs one command
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: 'Doing the poll. <<<RUN_COMMAND: {"command": "create_poll", "question": "Pizza?"}>>>' }
+      message: { content: '', tool_calls: [{ function: { name: 'create_poll', arguments: { question: 'Pizza?' } } }] }
     })
 
-    // Followup REPEATS the same tag (common AI hallucination/repetition)
+    // Followup REPEATS the same tool call (common AI hallucination/repetition)
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: 'I already did the poll: <<<RUN_COMMAND: {"command": "create_poll", "question": "Pizza?"}>>>' }
+      message: { content: '', tool_calls: [{ function: { name: 'create_poll', arguments: { question: 'Pizza?' } } }] }
     })
 
     // Final followup
@@ -134,9 +138,9 @@ describe('Chat Batch & De-duplication Safety', () => {
     mockListActions.mockReturnValue([{ name: 'add_reaction', description: 'Add reaction', schema: {} }])
 
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: 'Adding reactions! <<<RUN_COMMAND: {"command": "add_reaction", "emoji": "👍"}>>>' }
+      message: { content: '', tool_calls: [{ function: { name: 'add_reaction', arguments: { emoji: '👍' } } }] }
     }).mockResolvedValueOnce({
-      message: { content: 'And another! <<<RUN_COMMAND: {"command": "add_reaction", "emoji": "🔥"}>>>' }
+      message: { content: '', tool_calls: [{ function: { name: 'add_reaction', arguments: { emoji: '🔥' } } }] }
     }).mockResolvedValueOnce({
       message: { content: 'Done.' }
     })
@@ -152,7 +156,13 @@ describe('Chat Batch & De-duplication Safety', () => {
   test('Strict JSON De-duplication: Should block whitelisted actions if the FULL JSON is identical', async () => {
     // AI outputs EXACT SAME add_reaction twice
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: 'Double reaction! <<<RUN_COMMAND: {"command": "add_reaction", "emoji": "👍"}>>> <<<RUN_COMMAND: {"command": "add_reaction", "emoji": "👍"}>>>' }
+      message: {
+        content: '',
+        tool_calls: [
+          { function: { name: 'add_reaction', arguments: { emoji: '👍' } } },
+          { function: { name: 'add_reaction', arguments: { emoji: '👍' } } }
+        ]
+      }
     }).mockResolvedValueOnce({
       message: { content: 'Done.' }
     })
@@ -166,7 +176,13 @@ describe('Chat Batch & De-duplication Safety', () => {
   test('Hallucination Protection: Should block redundant execution of high-impact commands (e.g. multiple embeds)', async () => {
     // AI outputs TWO embeds in one message WITH NO OTHER TEXT
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: '<<<RUN_COMMAND: {"command": "send_embed", "title": "First"}>>> <<<RUN_COMMAND: {"command": "send_embed", "title": "Second"}>>>' }
+      message: {
+        content: '',
+        tool_calls: [
+          { function: { name: 'send_embed', arguments: { title: 'First' } } },
+          { function: { name: 'send_embed', arguments: { title: 'Second' } } }
+        ]
+      }
     }).mockResolvedValueOnce({
       message: { content: '' }
     })

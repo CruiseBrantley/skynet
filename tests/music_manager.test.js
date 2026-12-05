@@ -508,3 +508,80 @@ describe('MusicManager Autoplay integration', () => {
     spyStopUI.mockRestore()
   })
 })
+
+describe('MusicManager - Interaction Handling & Stale Buttons', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+    manager._handledInteractions.clear()
+    cleanup()
+  })
+
+  test('deduplicates concurrent handleInteraction calls with the same btn.id', async () => {
+    const mockQueue = makeQueue()
+    manager.queues.set('guild-dedup', mockQueue)
+
+    const btn = {
+      id: 'interaction-123',
+      guildId: 'guild-dedup',
+      customId: 'music_autoplay',
+      deferUpdate: jest.fn().mockResolvedValue()
+    }
+
+    await Promise.all([
+      manager.handleInteraction(btn),
+      manager.handleInteraction(btn)
+    ])
+
+    // Should only toggle once (false -> true), not flip back to false
+    expect(mockQueue.autoplay).toBe(true)
+    expect(btn.deferUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  test('handles music_lyrics on stale message (after restart / no queue) using message embeds', async () => {
+    const lyricsService = require('../util/LyricsService')
+    jest.spyOn(lyricsService, 'fetchLyrics').mockResolvedValueOnce('Line 1\nLine 2')
+
+    const mockMsg = {
+      embeds: [
+        { author: { name: '🎵 Now Playing' } },
+        { title: 'Mannie Fresh - Real Big', fields: [{ name: '📺 Channel', value: 'MannieFreshVEVO' }] }
+      ],
+      edit: jest.fn().mockResolvedValue()
+    }
+
+    const btn = {
+      id: 'stale-lyrics-1',
+      guildId: 'guild-none',
+      customId: 'music_lyrics',
+      message: mockMsg,
+      deferUpdate: jest.fn().mockResolvedValue()
+    }
+
+    await manager.handleInteraction(btn)
+
+    expect(btn.deferUpdate).toHaveBeenCalledTimes(1)
+    expect(lyricsService.fetchLyrics).toHaveBeenCalledWith('Mannie Fresh - Real Big', 'MannieFreshVEVO')
+    expect(mockMsg.edit).toHaveBeenCalledWith(expect.objectContaining({
+      embeds: expect.arrayContaining([
+        expect.objectContaining({ data: expect.objectContaining({ title: '📜 Lyrics: Mannie Fresh - Real Big' }) })
+      ])
+    }))
+  })
+
+  test('replies ephemerally for non-lyrics buttons when no active queue exists', async () => {
+    const btn = {
+      id: 'stale-pause-1',
+      guildId: 'guild-none',
+      customId: 'music_pause',
+      replied: false,
+      deferred: false,
+      reply: jest.fn().mockResolvedValue()
+    }
+
+    await manager.handleInteraction(btn)
+
+    expect(btn.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining('No active music session')
+    }))
+  })
+})

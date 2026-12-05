@@ -41,7 +41,7 @@ describe('SelfHealingEngine Owner Approval Workflow & Mock Resilience', () => {
     const mockInteraction = {
       user: { id: 'owner-12345' },
       channel: { send: mockSend },
-      guildId: 'g-1',
+      guildId: null,
       client: {}
     }
 
@@ -191,6 +191,60 @@ describe('SelfHealingEngine Owner Approval Workflow & Mock Resilience', () => {
     expect(appRes.name).toBe('custom_action')
   })
 
+  test('proposeActionFix skips protected built-in actions like http_request', async () => {
+    const result = await selfHealing.proposeActionFix({
+      actionName: 'http_request',
+      description: 'Executes HTTP request',
+      schema: {},
+      code: '',
+      error: new Error('HTTP 404 Not Found'),
+      params: { url: 'http://localhost:3000/api/music/play' }
+    })
+
+    expect(result).toBe(false)
+    expect(ollama.queryCodeCapableModel).not.toHaveBeenCalled()
+  })
+
+  test('delivers approval card via owner DM even when owner triggers it in a public guild channel', async () => {
+    jest.spyOn(ollama, 'queryCodeCapableModel').mockResolvedValue({
+      message: {
+        content: JSON.stringify({
+          reasoning: 'Fixed issue.',
+          fixed_code: 'await channel.send("ok");'
+        })
+      }
+    })
+
+    const mockChannelSend = jest.fn().mockResolvedValue({})
+    const mockOwnerSend = jest.fn().mockResolvedValue({})
+    const mockClient = {
+      users: {
+        fetch: jest.fn().mockResolvedValue({ send: mockOwnerSend })
+      }
+    }
+    const mockGuildInteraction = {
+      guildId: 'guild-public-1',
+      user: { id: 'owner-12345' },
+      channel: { send: mockChannelSend },
+      client: mockClient
+    }
+
+    const result = await selfHealing.proposeActionFix({
+      actionName: 'custom_action',
+      description: 'Custom action',
+      schema: {},
+      code: 'throw new Error("boom");',
+      error: new Error('boom'),
+      interaction: mockGuildInteraction,
+      client: mockClient
+    })
+
+    expect(result.success).toBe(true)
+    expect(mockChannelSend).not.toHaveBeenCalled()
+    expect(mockClient.users.fetch).toHaveBeenCalledWith('owner-12345')
+    expect(mockOwnerSend).toHaveBeenCalledTimes(1)
+  })
+
   test('createMockInteraction handles string and embed replies, followUp, and options getters', async () => {
     const rawInteraction = {
       id: 'i-2',
@@ -228,5 +282,144 @@ describe('SelfHealingEngine Owner Approval Workflow & Mock Resilience', () => {
     // Delete reply
     await mock.deleteReply()
     expect(rawInteraction.deleteReply).toHaveBeenCalled()
+  })
+
+  describe('handleButton interaction routing', () => {
+    test('returns false for non-repair buttons', async () => {
+      const handled = await selfHealing.handleButton({ customId: 'server_refresh_app' })
+      expect(handled).toBe(false)
+    })
+
+    test('rejects non-owner clicks', async () => {
+      const mockReply = jest.fn().mockResolvedValue({})
+      const interaction = {
+        customId: 'repair_approve_test_123',
+        user: { id: 'impostor-999' },
+        reply: mockReply
+      }
+
+      const handled = await selfHealing.handleButton(interaction)
+      expect(handled).toBe(true)
+      expect(mockReply).toHaveBeenCalledWith(expect.objectContaining({
+        content: expect.stringContaining('Unauthorized'),
+        ephemeral: true
+      }))
+    })
+
+    test('replies when proposal is missing or expired', async () => {
+      const mockReply = jest.fn().mockResolvedValue({})
+      const interaction = {
+        customId: 'repair_approve_nonexistent_proposal',
+        user: { id: 'owner-12345' },
+        reply: mockReply
+      }
+
+      const handled = await selfHealing.handleButton(interaction)
+      expect(handled).toBe(true)
+      expect(mockReply).toHaveBeenCalledWith(expect.objectContaining({
+        content: expect.stringContaining('expired or already been processed'),
+        ephemeral: true
+      }))
+    })
+
+    test('approves proposal and updates interaction message', async () => {
+      const actionExecutor = require('../util/ActionExecutor')
+      jest.spyOn(actionExecutor, 'registerAction').mockReturnValue({ success: true })
+
+      selfHealing.pendingProposals.set('repair_test_button_approve', {
+        proposalId: 'repair_test_button_approve',
+        targetType: 'action',
+        name: 'test_action',
+        description: 'desc',
+        schema: {},
+        fixedCode: 'return true;',
+        reasoning: 'Fixed syntax',
+        error: 'SyntaxError',
+        timestamp: Date.now()
+      })
+
+      const mockUpdate = jest.fn().mockResolvedValue({})
+      const interaction = {
+        customId: 'repair_approve_repair_test_button_approve',
+        user: { id: 'owner-12345' },
+        client: {},
+        message: {
+          embeds: [{ data: { title: 'Old Title', color: 0xFFA500, fields: [] } }],
+          components: [{
+            toJSON: () => ({
+              type: 1,
+              components: [
+                { type: 2, custom_id: 'repair_approve_1', style: 3, label: 'Approve' },
+                { type: 2, custom_id: 'repair_reject_1', style: 4, label: 'Reject' }
+              ]
+            })
+          }]
+        },
+        update: mockUpdate
+      }
+
+      const handled = await selfHealing.handleButton(interaction)
+      expect(handled).toBe(true)
+      expect(selfHealing.pendingProposals.has('repair_test_button_approve')).toBe(false)
+      expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({
+        embeds: expect.arrayContaining([
+          expect.objectContaining({
+            data: expect.objectContaining({
+              title: expect.stringContaining('Auto-Repair Applied: test_action')
+            })
+          })
+        ]),
+        components: expect.arrayContaining([
+          expect.objectContaining({
+            components: expect.arrayContaining([
+              expect.objectContaining({
+                data: expect.objectContaining({ disabled: true })
+              })
+            ])
+          })
+        ])
+      }))
+    })
+
+    test('rejects proposal and updates interaction message', async () => {
+      selfHealing.pendingProposals.set('repair_test_button_reject', {
+        proposalId: 'repair_test_button_reject',
+        targetType: 'slash',
+        name: 'test_slash',
+        timestamp: Date.now()
+      })
+
+      const mockUpdate = jest.fn().mockResolvedValue({})
+      const interaction = {
+        customId: 'repair_reject_repair_test_button_reject',
+        user: { id: 'owner-12345' },
+        message: {
+          embeds: [{ data: { title: 'Old Title', color: 0xFFA500, fields: [] } }],
+          components: [{
+            toJSON: () => ({
+              type: 1,
+              components: [
+                { type: 2, custom_id: 'repair_approve_1', style: 3, label: 'Approve' },
+                { type: 2, custom_id: 'repair_reject_1', style: 4, label: 'Reject' }
+              ]
+            })
+          }]
+        },
+        update: mockUpdate
+      }
+
+      const handled = await selfHealing.handleButton(interaction)
+      expect(handled).toBe(true)
+      expect(selfHealing.pendingProposals.has('repair_test_button_reject')).toBe(false)
+      expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({
+        embeds: expect.arrayContaining([
+          expect.objectContaining({
+            data: expect.objectContaining({
+              title: expect.stringContaining('Auto-Repair Rejected: /test_slash')
+            })
+          })
+        ])
+      }))
+    })
   })
 })

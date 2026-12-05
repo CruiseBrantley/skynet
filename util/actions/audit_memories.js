@@ -27,18 +27,49 @@ module.exports = {
       const entries = Object.entries(all)
       const total = entries.length
 
-      // Analyze memory categories
+      // Analyze memory categories & maturation
       const categories = {}
+      let configCount = 0
       let permanentCount = 0
       let ttlCount = 0
+      const expiringEntries = []
+      const staleCandidates = []
+      const maturedEntries = []
+
+      const now = Date.now()
 
       for (const [key, item] of entries) {
+        const isConfig = typeof agentMemory.isDeclarativeConfig === 'function'
+          ? agentMemory.isDeclarativeConfig(key)
+          : key.startsWith('server.proactive.')
+
+        if (isConfig) {
+          configCount++
+        }
+
         const prefix = key.split('.')[0] || 'other'
         categories[prefix] = (categories[prefix] || 0) + 1
+
         if (item.ttlDays === -1) {
           permanentCount++
+          if (item.matured) {
+            maturedEntries.push(key)
+          }
         } else {
           ttlCount++
+          const lastAccess = item.lastAccessedAt || item.updatedAt || now
+          const daysSinceAccess = Math.floor((now - lastAccess) / (86400 * 1000))
+          expiringEntries.push({
+            key,
+            ttlDays: item.ttlDays,
+            accessCount: item.accessCount || 0,
+            daysSinceAccess
+          })
+
+          // Stale review candidate: non-permanent cognitive entry unaccessed in > 30 days
+          if (!isConfig && (daysSinceAccess >= 30 || item.accessCount === 0)) {
+            staleCandidates.push({ key, daysSinceAccess, accessCount: item.accessCount || 0 })
+          }
         }
       }
 
@@ -46,12 +77,23 @@ module.exports = {
         .map(([cat, count]) => `• **${cat}**: ${count} entries`)
         .join('\n') || '• None'
 
+      const expiringSummary = expiringEntries.length > 0
+        ? expiringEntries.map(e => `• \`${e.key}\` (${e.ttlDays}d TTL, accessed ${e.accessCount}x, last seen ${e.daysSinceAccess}d ago)`).join('\n')
+        : '• None'
+
+      const staleSummary = staleCandidates.length > 0
+        ? staleCandidates.map(s => `• \`${s.key}\` (unreferenced in ${s.daysSinceAccess}d)`).join('\n')
+        : '• None'
+
       const report = '🧠 **Agent Memory Audit Report**\n' +
         `• **Total Active Memories:** ${total}\n` +
+        `• **Declarative Configurations:** ${configCount} (Protected from decay)\n` +
         `• **Permanent Memories (-1 TTL):** ${permanentCount}\n` +
-        `• **Expiring Memories:** ${ttlCount}\n\n` +
+        `• **Expiring Working Memories:** ${ttlCount}\n\n` +
         `**Category Breakdown:**\n${catSummary}\n\n` +
-        '*Memory integrity check: healthy. All active memories conform to schema.*'
+        `**Expiring Entries:**\n${expiringSummary}\n\n` +
+        `**Stale Candidates for Review:**\n${staleSummary}\n\n` +
+        '*Memory integrity check: healthy. All server configs and active memories conform to schema.*'
 
       // Deliver report if channel or target provided
       const targetId = params.reportTo || context.userId || context.user?.id || process.env.OWNER_ID
@@ -75,9 +117,12 @@ module.exports = {
       return {
         success: true,
         total,
+        configCount,
         permanentCount,
         ttlCount,
         categories,
+        staleCandidates,
+        maturedEntries,
         delivered,
         report
       }

@@ -455,9 +455,9 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     }
 
     const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
-    const candidateModels = [primaryModel, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'].filter((v, i, a) => a.indexOf(v) === i)
-    const geminiTtftMs = parseInt(process.env.GEMINI_TTFT_MS, 10) || 5000
-    const geminiInactivityMs = parseInt(process.env.GEMINI_INACTIVITY_MS, 10) || 5000
+    const candidateModels = [primaryModel, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-flash-latest', 'gemini-flash-lite-latest'].filter((v, i, a) => a.indexOf(v) === i)
+    const geminiTtftMs = parseInt(process.env.GEMINI_TTFT_MS, 10) || 15000
+    const geminiInactivityMs = parseInt(process.env.GEMINI_INACTIVITY_MS, 10) || 12000
 
     let geminiContents = []
     if (payload.messages) {
@@ -622,17 +622,28 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     const secondaryPort = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
     const secondaryUrl = `http://${secondaryHost}:${secondaryPort}${endpoint}`
     const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL || 'qwen3.5:9b'
+    const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 16384
     const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 30000
     const ollamaInactivityMs = parseInt(process.env.OLLAMA_INACTIVITY_MS, 10) || 15000
     const timeoutMs = 180000
     const isStream = typeof onToken === 'function'
+    const cappedOptions = payload.options
+      ? { ...payload.options, num_ctx: Math.min(payload.options.num_ctx || secondaryMaxCtx, secondaryMaxCtx) }
+      : { num_ctx: secondaryMaxCtx }
+    const secondaryPayload = {
+      ...payload,
+      model: secondaryModel,
+      stream: isStream,
+      keep_alive: payload.keep_alive || '5m',
+      options: cappedOptions
+    }
     const abortController = new AbortController()
 
     let response
     try {
       response = await axios.post(
         secondaryUrl,
-        { ...payload, model: secondaryModel, stream: isStream, keep_alive: payload.keep_alive || '5m' },
+        secondaryPayload,
         {
           timeout: isStream ? ollamaTtftMs : timeoutMs,
           ...(isStream ? { responseType: 'stream', signal: abortController.signal } : {})
@@ -646,7 +657,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         const retryAbort = new AbortController()
         response = await axios.post(
           secondaryUrl,
-          { ...payload, model: secondaryModel, stream: isStream, keep_alive: payload.keep_alive || '5m' },
+          secondaryPayload,
           {
             timeout: isStream ? ollamaTtftMs : timeoutMs,
             ...(isStream ? { responseType: 'stream', signal: retryAbort.signal } : {})
@@ -691,10 +702,12 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         logger.info(`querySecondaryRemote: Recovered thinking text as response from ${secondaryHost}`)
         return { message: { role: 'assistant', content: data.message.thinking.trim() } }
       }
-      throw new Error(`Secondary Model ${secondaryModel} produced empty content.`)
     } else if (data && data.response && data.response.trim().length > 0) {
       logger.info(`querySecondaryRemote: Legacy Success from ${secondaryHost}`)
-      return { message: { role: 'assistant', content: data.response } }
+      return { message: { role: 'assistant', content: data.response }, response: data.response }
+    } else if (data && data.thinking && data.thinking.trim().length > 0) {
+      logger.info(`querySecondaryRemote: Legacy Success (Recovered Thinking) from ${secondaryHost}`)
+      return { message: { role: 'assistant', content: data.thinking.trim() }, response: data.thinking.trim() }
     }
 
     throw new Error('Malformed Ollama response from secondary host.')
@@ -733,6 +746,28 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     }
     logger.info(`Primary Ollama failed (${failureReason}). Falling back directly to Level 2 (Gemini).`)
     return queryOllama(endpoint, payload, 2, onToken, { ...options, hasTriedSecondary: true })
+  }
+
+  // Optional background-offload path: route background jobs (e.g. MemoryDistiller) to Secondary PC first
+  // so they never contend with or wake the primary 5090 workstation during interactive chat.
+  if (options.preferSecondary === true && options.allowSecondaryFallback !== false && !options.hasTriedSecondary) {
+    const secondaryHost = process.env.OLLAMA_SECONDARY_HOST
+    const secondaryPort = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
+    const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL
+    if (secondaryHost && secondaryModel) {
+      const gameServersActive = await areGameServersActive()
+      if (!gameServersActive) {
+        const isSecondaryOnline = await checkPortOpen(secondaryHost, secondaryPort, 1000)
+        if (isSecondaryOnline) {
+          try {
+            logger.info(`queryOllama: Offloading background request to Secondary Host (${secondaryHost} - ${secondaryModel}).`)
+            return await querySecondaryRemote(endpoint, payload, onToken, options)
+          } catch (secErr) {
+            logger.warn(`queryOllama: Secondary offload (${secondaryHost}) failed: ${secErr.message}. Falling back to Primary.`)
+          }
+        }
+      }
+    }
   }
 
   // Level 0: Primary Remote Workstation
@@ -799,14 +834,8 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         logger.info(`queryOllama: Level 0 Chat Success from ${remoteHost}`)
         return data
       }
-      // If content is empty but thinking contains code, command, or text, recover it
+      // If content is empty but thinking contains code, recover it
       if (data?.message?.thinking && typeof data.message.thinking === 'string') {
-        const cmdMatch = data.message.thinking.match(/<<<RUN_COMMAND[\s\S]*?>>>/)
-        if (cmdMatch) {
-          logger.info(`queryOllama: Recovered command from streaming thinking block on ${remoteHost}`)
-          if (typeof onToken === 'function') onToken(cmdMatch[0])
-          return { message: { role: 'assistant', content: cmdMatch[0] } }
-        }
         const codeMatch = data.message.thinking.match(/```[\s\S]*?```/)
         if (codeMatch) {
           logger.info(`queryOllama: Recovered code block from streaming thinking block on ${remoteHost}`)
@@ -851,13 +880,8 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         logger.info(`queryOllama: Level 0 Chat Success from ${remoteHost}`)
         return data
       }
-      // If content is empty but thinking contains code or response, extract it
+      // If content is empty but thinking contains code, extract it
       if (data.message.thinking && typeof data.message.thinking === 'string') {
-        const cmdMatch = data.message.thinking.match(/<<<RUN_COMMAND[\s\S]*?>>>/)
-        if (cmdMatch) {
-          logger.info(`queryOllama: Recovered command from thinking block on ${remoteHost}`)
-          return { message: { role: 'assistant', content: cmdMatch[0] } }
-        }
         const codeMatch = data.message.thinking.match(/```[\s\S]*?```/)
         if (codeMatch) {
           logger.info(`queryOllama: Recovered code block from thinking block on ${remoteHost}`)
@@ -884,7 +908,10 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       }
     } else if (data && data.response && data.response.trim().length > 0) {
       logger.info(`queryOllama: Level 0 Legacy Success from ${remoteHost} (Mapped to Chat)`)
-      return { message: { role: 'assistant', content: data.response } }
+      return { message: { role: 'assistant', content: data.response }, response: data.response }
+    } else if (data && data.thinking && data.thinking.trim().length > 0) {
+      logger.info(`queryOllama: Level 0 Legacy Success (Recovered Thinking) from ${remoteHost}`)
+      return { message: { role: 'assistant', content: data.thinking.trim() }, response: data.thinking.trim() }
     }
 
     throw new Error('Malformed Ollama response: Missing valid message.content or response fields.')
@@ -905,8 +932,8 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
  */
 async function queryLocalOrRemote (endpoint, payload, onToken = null, options = {}) {
   const remoteModel = process.env.OLLAMA_REMOTE_MODEL
-  const isQwen3 = (remoteModel || '').toLowerCase().includes('qwen3')
-  const defaultCtx = isQwen3 ? 65536 : 8192
+  const isModernQwen = /qwen[34]/i.test(remoteModel || '')
+  const defaultCtx = isModernQwen ? 65536 : 8192
 
   if (!payload.options) payload.options = {}
   if (!payload.options.num_ctx) payload.options.num_ctx = defaultCtx
@@ -927,6 +954,8 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
     commandsContext = '',
     logsContext = '',
     guildId = null,
+    channelId = null,
+    activeUsers = null,
     systemPrompt = '',
     userId = null
   } = options
@@ -938,7 +967,7 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
 
   // Qwen & Gemma 4 Family Enhancements:
   const isQwen = currentModel.toLowerCase().includes('qwen')
-  const isQwen3 = currentModel.toLowerCase().includes('qwen3')
+  const isModernQwen = /qwen[34]/i.test(currentModel)
   const isGemma4 = currentModel.toLowerCase().includes('gemma4')
 
   let numCtx = 8192
@@ -949,7 +978,7 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
     // Level 2 Backup is Gemini API (1M token context window)
     maxMemoryChars = 8000
     think = false
-  } else if (isQwen3) {
+  } else if (isModernQwen) {
     numCtx = 65536 // 64k context window on RTX 5090
     maxMemoryChars = 8000 // Full deep memory history for 5090
     think = options.think !== undefined ? Boolean(options.think) : Boolean(options.isCodeTask)
@@ -966,19 +995,70 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
   const agentMemory = require('./AgentMemory')
   const isOwner = userId === process.env.OWNER_ID
   const isDM = !guildId
-  const memorySummary = (isOwner && isDM)
-    ? agentMemory.getSummary('all', maxMemoryChars)
-    : agentMemory.getSummary(guildId, maxMemoryChars)
+  const effectiveMemoryScope = (isOwner && isDM) ? 'all' : guildId
+  let memorySummary = agentMemory.getSummary(effectiveMemoryScope, maxMemoryChars, { channelId, activeUsers })
+
+  // Semantic Vector Recall: surface relevant long-term memories (including inactive users or older facts)
+  // based on the latest user message, with a strict 1500ms budget so chat latency is never impacted.
+  if (process.env.NODE_ENV !== 'test' && typeof agentMemory.semanticSearch === 'function') {
+    const latestUserMsg = [...messages].reverse().find(m =>
+      m.role === 'user' &&
+      typeof m.content === 'string' &&
+      !m.content.startsWith('[TOOL OBSERVATION') &&
+      !m.content.startsWith('[SYSTEM')
+    )
+    const semanticQuery = latestUserMsg?.content?.trim()
+    if (semanticQuery && semanticQuery.length >= 4) {
+      let semTimer
+      try {
+        const semanticHits = await Promise.race([
+          agentMemory.semanticSearch(semanticQuery, effectiveMemoryScope, {
+            channelId,
+            topK: 5,
+            minScore: 0.55
+          }),
+          new Promise(resolve => {
+            semTimer = setTimeout(() => resolve([]), 1500)
+            if (semTimer.unref) semTimer.unref()
+          })
+        ])
+        if (Array.isArray(semanticHits) && semanticHits.length > 0) {
+          const freshHits = semanticHits.filter(h => !memorySummary || !memorySummary.includes(`- ${h.key}:`))
+          if (freshHits.length > 0) {
+            const semBlock = '[SEMANTICALLY RELEVANT LONG-TERM MEMORIES]\n' + freshHits.map(h => {
+              const valStr = (typeof h.value === 'object' && h.value !== null) ? JSON.stringify(h.value) : h.value
+              const dateStr = (typeof agentMemory.formatRecordedDate === 'function' && h.entry?.updatedAt)
+                ? agentMemory.formatRecordedDate(h.entry.updatedAt)
+                : ''
+              return dateStr ? `- ${h.key}: ${valStr} [recorded ${dateStr}]` : `- ${h.key}: ${valStr}`
+            }).join('\n')
+            memorySummary = memorySummary ? `${memorySummary}\n\n${semBlock}` : semBlock
+            logger.info(`AgentMemory: Surfaced ${freshHits.length} semantic recall hit(s) for query (${freshHits.map(h => `${h.key}:${h.score.toFixed(2)}`).join(', ')})`)
+          }
+        }
+      } catch (semErr) {
+        logger.debug?.(`AgentMemory: Semantic recall skipped: ${semErr.message}`)
+      } finally {
+        if (semTimer) clearTimeout(semTimer)
+      }
+    }
+  }
+
   const memoryBlock = memorySummary ? `\n\nLONG-TERM MEMORY & ACTIVE RULES:\n${memorySummary}` : ''
 
   const { getBasePrompt } = require('./systemPrompt')
   const baseSystemPrompt = systemPrompt || getBasePrompt()
 
   let effectiveCommandsContext = commandsContext
-  if (!effectiveCommandsContext) {
-    if (options.tools && Array.isArray(options.tools) && options.tools.length > 0) {
-      const toolNames = options.tools.map(t => t.function?.name || t.name).filter(Boolean).join(', ')
-      effectiveCommandsContext = `Active tools registered for native function calls: ${toolNames}. You can execute any of these directly via native tool calling.`
+  if (options.tools && Array.isArray(options.tools) && options.tools.length > 0) {
+    const toolNames = options.tools.map(t => t.function?.name || t.name).filter(Boolean).join(', ')
+    const nativeSummary = `Active tools registered for native function calls: ${toolNames}. You can execute any of these directly via native tool calling.`
+    effectiveCommandsContext = effectiveCommandsContext
+      ? `${effectiveCommandsContext}\n${nativeSummary}`
+      : nativeSummary
+  } else if (!effectiveCommandsContext) {
+    if (Array.isArray(options.tools) && options.tools.length === 0) {
+      effectiveCommandsContext = 'Direct conversational response mode (no tool calls required for this step).'
     } else {
       const ActionExecutor = require('./ActionExecutor')
       effectiveCommandsContext = 'Available Tools & Actions:\n' + ActionExecutor.listActions({ isOwner, isPrivate: isDM }).map(a => `- ${a.name}: ${a.description} (JSON Params: ${JSON.stringify(a.schema)})`).join('\n')
@@ -997,9 +1077,14 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
   // Dynamic context appended at suffix
   sysMsg += `\n\nCURRENT APPLICATION STATE:\n${effectiveCommandsContext}\n\n${logsContext}${memoryBlock}\n\nCURRENT SYSTEM DATE & TIME:\n${new Date().toLocaleString('en-US', { timeZoneName: 'short' })}`
 
+  const { stripBotPrefix } = require('./chat/constants')
   const processedMessages = messages.map((msg, idx) => {
     if (idx === 0 && msg.role === 'system') {
       return { ...msg, content: sysMsg }
+    }
+    if (msg.role === 'assistant' && typeof msg.content === 'string') {
+      const cleanAssistant = stripBotPrefix(msg.content, botName).trim()
+      return { ...msg, content: cleanAssistant || msg.content }
     }
     return msg
   })
@@ -1135,10 +1220,10 @@ async function queryCodeCapableModel (endpoint, payload, onToken = null) {
       const data = response.data
       const content = data?.message?.content
 
-      // If content is empty but thinking was returned and contains command/code, extract it
+      // If content is empty but thinking was returned and contains a JSON command object, extract it
       if ((!content || content.length === 0) && data?.message?.thinking) {
         const thinkText = data.message.thinking
-        const cmdMatch = thinkText.match(/<<<RUN_COMMAND:\s*\{[\s\S]*?\}>>>/) || thinkText.match(/\{[\s\S]*"command"[\s\S]*\}/)
+        const cmdMatch = thinkText.match(/\{[\s\S]*"command"[\s\S]*\}/)
         if (cmdMatch) {
           logger.info('queryCodeCapableModel: Extracted valid command from thinking block when content was empty.')
           return { message: { role: 'assistant', content: cmdMatch[0] } }

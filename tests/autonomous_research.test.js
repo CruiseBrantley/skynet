@@ -62,8 +62,8 @@ describe('Autonomous Research & Loop Limits', () => {
 
   test('Research Whitelist: Should allow multiple web_search calls in one turn', async () => {
     queryOllamaWithContext
-      .mockResolvedValueOnce({ message: { content: 'Searching... <<<RUN_COMMAND: {"command": "web_search", "query": "part 1"}>>>' } })
-      .mockResolvedValueOnce({ message: { content: 'More depth... <<<RUN_COMMAND: {"command": "web_search", "query": "part 2"}>>>' } })
+      .mockResolvedValueOnce({ message: { content: '', tool_calls: [{ function: { name: 'web_search', arguments: { query: 'part 1' } } }] } })
+      .mockResolvedValueOnce({ message: { content: '', tool_calls: [{ function: { name: 'web_search', arguments: { query: 'part 2' } } }] } })
       .mockResolvedValueOnce({ message: { content: 'Final answer.' } })
 
     await chat.execute(mockInteraction, {})
@@ -78,7 +78,7 @@ describe('Autonomous Research & Loop Limits', () => {
     // We'll simulate 9 reactions. The 10th should be blocked by loopCount < 10.
     let setup = queryOllamaWithContext
     for (let i = 1; i <= 9; i++) {
-      setup = setup.mockResolvedValueOnce({ message: { content: `<<<RUN_COMMAND: {"command": "add_reaction", "emoji": "${i}"}>>>` } })
+      setup = setup.mockResolvedValueOnce({ message: { content: '', tool_calls: [{ function: { name: 'add_reaction', arguments: { emoji: `${i}` } } }] } })
     }
     setup.mockResolvedValueOnce({ message: { content: 'Done.' } })
 
@@ -91,7 +91,15 @@ describe('Autonomous Research & Loop Limits', () => {
 
   test('Loop Protection: Should still block identical JSON even for whitelisted commands', async () => {
     queryOllamaWithContext
-      .mockResolvedValueOnce({ message: { content: '<<<RUN_COMMAND: {"command": "web_search", "query": "same"}>>> <<<RUN_COMMAND: {"command": "web_search", "query": "same"}>>>' } })
+      .mockResolvedValueOnce({
+        message: {
+          content: '',
+          tool_calls: [
+            { function: { name: 'web_search', arguments: { query: 'same' } } },
+            { function: { name: 'web_search', arguments: { query: 'same' } } }
+          ]
+        }
+      })
       .mockResolvedValueOnce({ message: { content: 'Done.' } })
 
     await chat.execute(mockInteraction, {})

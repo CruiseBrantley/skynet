@@ -11,6 +11,7 @@ const InstanceGuardian = require('./guardian')
 const telemetry = require('./telemetry')
 const { agentTurn, AgentTurnManager } = require('./agent')
 const conversationStore = require('./conversationStore')
+const gameServerWatchdog = require('../util/gameServerWatchdog')
 
 class CoreController {
   constructor ({ database, config = {} } = {}) {
@@ -56,6 +57,12 @@ class CoreController {
         this.guardian.init().catch(e => logger.warn(`InstanceGuardian init warning: ${e.message}`))
       } catch (e) {
         logger.warn(`InstanceGuardian init error: ${e.message}`)
+      }
+
+      try {
+        gameServerWatchdog.startWatchdog(this)
+      } catch (e) {
+        logger.warn(`gameServerWatchdog init error: ${e.message}`)
       }
     }
 

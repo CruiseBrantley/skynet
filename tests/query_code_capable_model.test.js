@@ -146,7 +146,7 @@ describe('queryCodeCapableModel Routing', () => {
 
     axios.post.mockResolvedValueOnce({
       data: {
-        message: { role: 'assistant', content: '<<<RUN_COMMAND: {"command": "create_slash_command", "name": "roll"}>>>' }
+        message: { role: 'assistant', content: '{"command": "create_slash_command", "name": "roll"}' }
       }
     })
 

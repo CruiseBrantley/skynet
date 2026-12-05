@@ -108,10 +108,15 @@ function buildNowPlayingEmbed (track, upcoming, positionSeconds, isPaused = fals
   // --- STAGE 3: The Lyrics Panel (CONDITIONAL) ---
   let lyricsEmbed = null
   if (lyrics) {
+    let desc = lyrics
+    if (desc.length > 4000) {
+      const breakIdx = desc.lastIndexOf('\n', 3950)
+      desc = desc.substring(0, breakIdx > 0 ? breakIdx : 3950) + '\n...'
+    }
     lyricsEmbed = new EmbedBuilder()
       .setColor(mainColor)
       .setTitle(`📜 Lyrics: ${track.title}`)
-      .setDescription(lyrics.length > 4000 ? lyrics.substring(0, 4000) + '...' : lyrics)
+      .setDescription(desc)
   }
 
   // Final Footer Consolidation (Pinned to bottom)

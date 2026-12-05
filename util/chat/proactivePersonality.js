@@ -138,6 +138,7 @@ Emoji:`
 
       const result = await queryOllama('/api/generate', {
         prompt,
+        think: false,
         options: { temperature: 0.2, num_predict: 15 }
       }, 0)
 
@@ -283,10 +284,7 @@ async function executeProactiveInterjection (message, client, database) {
           .replace(/<think[\s\S]*?(?:<\/think>|$)/gi, '')
           .replace(/<thought[\s\S]*?(?:<\/thought>|$)/gi, '')
           .replace(/<action[\s\S]*?(?:<\/action>|$)/gi, '')
-          .replace(/<<<[Rr][Uu][Nn]_[Cc][Oo][Mm][Mm][Aa][Nn][Dd][\s\S]*?(?:>>>|$)/gi, '')
-          .replace(/<<<[\s\S]*?(?:>>>|$)/gi, '')
           .replace(/<[a-zA-Z0-9_]*$/g, '')
-          .replace(/<<*$/g, '')
           .trim()
 
         if (!visibleText) return

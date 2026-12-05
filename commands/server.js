@@ -8,6 +8,7 @@ const logger = require('../logger')
 const SSH_KEY = process.env.STEAM_SSH_KEY
 const SSH_HOST = process.env.STEAM_SSH_HOST
 const STEAMCMD = process.env.STEAM_STEAMCMD_PATH
+const { startServerProcess, stopServerProcess, trackServerChannel } = require('../util/gameServerWatchdog')
 
 // Load app configurations
 const appConfigPath = path.join(__dirname, '../config/steam_apps.json')
@@ -77,8 +78,7 @@ function formatElapsed (startTime) {
 /**
  * Queries the server via Steam A2S_INFO protocol to get full server info.
  */
-function getServerInfo (host, port) {
-  // ... (logic remains same, just placing helper here if needed later)
+function getServerInfo (host, port, timeout = (process.env.NODE_ENV === 'test' ? 50 : 5000)) {
   return new Promise((resolve, reject) => {
     const client = dgram.createSocket('udp4')
     const query = Buffer.from([
@@ -162,13 +162,14 @@ function getServerInfo (host, port) {
 
     sendQuery(query)
 
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (!resolved) {
         resolved = true
         client.close()
         resolve(null)
       }
-    }, 5000)
+    }, timeout)
+    if (timer.unref) timer.unref()
   })
 }
 
@@ -304,20 +305,65 @@ async function fetchStatusPayload (app) {
     )
   }
 
-  const row = new ActionRowBuilder()
-    .addComponents(
+  const displayHost = app.host || app.publicIp
+  if (displayHost || app.password || app.instructions) {
+    const joinLines = []
+    if (displayHost) {
+      const portPart = app.gamePort ? `:${app.gamePort}` : (app.queryPort ? `:${app.queryPort}` : '')
+      joinLines.push(`• **Direct Connect:** \`${displayHost}${portPart}\``)
+    }
+    if (app.queryPort && app.gamePort && app.queryPort !== app.gamePort) {
+      joinLines.push(`• **Steam Query Port:** \`${app.queryPort}\``)
+    }
+    if (app.password) {
+      joinLines.push(`• **Password:** ||\`${app.password}\`||`)
+    }
+    if (app.instructions) {
+      joinLines.push(`• **How to Connect:**\n${app.instructions}`)
+    }
+
+    if (joinLines.length > 0) {
+      embed.addFields({ name: '🎮 How to Join', value: joinLines.join('\n'), inline: false })
+    }
+  }
+
+  const buttons = [
+    new ButtonBuilder()
+      .setCustomId(`server_refresh_${app.key}`)
+      .setLabel('Refresh Status')
+      .setStyle(ButtonStyle.Primary)
+      .setEmoji('🔄')
+  ]
+
+  if (!info && resources === 'Offline') {
+    buttons.push(
       new ButtonBuilder()
-        .setCustomId(`server_refresh_${app.key}`)
-        .setLabel('Refresh Status')
-        .setStyle(ButtonStyle.Primary)
-        .setEmoji('🔄'),
+        .setCustomId(`server_start_${app.key}`)
+        .setLabel('Start Server')
+        .setStyle(ButtonStyle.Success)
+        .setEmoji('▶️')
+    )
+  } else {
+    buttons.push(
       new ButtonBuilder()
-        .setCustomId(`server_update_${app.key}`)
-        .setLabel('Update Server')
-        .setStyle(ButtonStyle.Danger)
-        .setEmoji('📥')
+        .setCustomId(`server_stop_${app.key}`)
+        .setLabel('Stop Server')
+        .setStyle(ButtonStyle.Secondary)
+        .setEmoji('⏹️')
         .setDisabled(!!(info && info.players > 0))
     )
+  }
+
+  buttons.push(
+    new ButtonBuilder()
+      .setCustomId(`server_update_${app.key}`)
+      .setLabel('Update Server')
+      .setStyle(ButtonStyle.Danger)
+      .setEmoji('📥')
+      .setDisabled(!!(info && info.players > 0))
+  )
+
+  const row = new ActionRowBuilder().addComponents(buttons)
 
   return { embeds: [embed], components: [row] }
 }
@@ -397,7 +443,16 @@ async function runUpdateProcess (interaction, app, force, isAdmin, startTime) {
     // Stage 4: Start the server
     stages[4].status = 'running'
     await refresh()
-    await runSSH(`wmic process call create "${app.installDir}\\${app.executable}", "${app.installDir}"`)
+    const exeParts = app.executable.split(' ')
+    const exePath = `${app.installDir}\\${exeParts[0]}`
+    const cmdArgs = exeParts.slice(1).join(' ')
+    const fullCmd = cmdArgs ? `\\"${exePath}\\" ${cmdArgs}` : `\\"${exePath}\\"`
+    try {
+      await runSSH(`powershell -Command "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${fullCmd}'; CurrentDirectory='${app.installDir}'}"`)
+    } catch {
+      await runSSH(`wmic process call create "${app.installDir}\\${app.executable}", "${app.installDir}"`)
+    }
+    trackServerChannel(app.key, interaction.channelId, interaction.guildId)
     stages[4].status = 'done'
 
     // Stage 5: Verify new build
@@ -416,8 +471,8 @@ async function runUpdateProcess (interaction, app, force, isAdmin, startTime) {
 
     await interaction.editReply({ embeds: [getUpdateEmbed(app, stages, null, finalMsg)], components: [] })
 
-    // Auto-transition back to status after 10 seconds
-    setTimeout(async () => {
+    // Auto-transition back to status after 30 seconds
+    const timer = setTimeout(async () => {
       try {
         const updatedPayload = await fetchStatusPayload(app)
         await interaction.editReply(updatedPayload)
@@ -425,6 +480,7 @@ async function runUpdateProcess (interaction, app, force, isAdmin, startTime) {
         logger.warn(`Auto-transition back to status failed for ${app.name}: ${transitionErr.message}`)
       }
     }, 30000)
+    if (timer.unref) timer.unref()
   } catch (err) {
     logger.error(`${app.name} update error: ${err.message}`)
     const current = stages.find(s => s.status === 'running')
@@ -452,6 +508,31 @@ module.exports = {
             .setDescription('The server to check')
             .setRequired(true)
             .setAutocomplete(true)
+        )
+    )
+    .addSubcommand(sub =>
+      sub.setName('start')
+        .setDescription('Start a dedicated game server')
+        .addStringOption(opt =>
+          opt.setName('name')
+            .setDescription('The server to start')
+            .setRequired(true)
+            .setAutocomplete(true)
+        )
+    )
+    .addSubcommand(sub =>
+      sub.setName('stop')
+        .setDescription('Stop a dedicated game server')
+        .addStringOption(opt =>
+          opt.setName('name')
+            .setDescription('The server to stop')
+            .setRequired(true)
+            .setAutocomplete(true)
+        )
+        .addBooleanOption(opt =>
+          opt.setName('force')
+            .setDescription('Force stop even if players are online')
+            .setRequired(false)
         )
     )
     .addSubcommand(sub =>
@@ -487,7 +568,7 @@ module.exports = {
   },
 
   async handleButton (interaction) {
-    const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.Administrator)
+    const isAdmin = interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)
 
     if (interaction.customId.startsWith('server_refresh_')) {
       const key = interaction.customId.replace('server_refresh_', '')
@@ -499,11 +580,10 @@ module.exports = {
       const currentEmbed = firstEmbed ? EmbedBuilder.from(firstEmbed) : new EmbedBuilder().setTitle('Server Status').setColor('#3498db')
       currentEmbed.setFooter({ text: 'Refreshing status... please wait.' })
 
-      const disabledRow = new ActionRowBuilder()
-        .addComponents(
-          ButtonBuilder.from(interaction.message.components[0].components[0]).setDisabled(true),
-          ButtonBuilder.from(interaction.message.components[0].components[1]).setDisabled(true)
-        )
+      const disabledButtons = (interaction.message.components[0]?.components || []).map(btn =>
+        ButtonBuilder.from(btn).setDisabled(true)
+      )
+      const disabledRow = new ActionRowBuilder().addComponents(disabledButtons)
 
       await interaction.update({ embeds: [currentEmbed], components: [disabledRow] })
 
@@ -513,12 +593,71 @@ module.exports = {
       } catch (err) {
         logger.error(`Refresh error: ${err.message}`)
         const errorEmbed = EmbedBuilder.from(currentEmbed).setFooter({ text: `Failed to refresh: ${err.message}` })
-        const enabledRow = new ActionRowBuilder()
-          .addComponents(
-            ButtonBuilder.from(disabledRow.components[0]).setDisabled(false),
-            ButtonBuilder.from(disabledRow.components[1]).setDisabled(false)
-          )
-        await interaction.editReply({ embeds: [errorEmbed], components: [enabledRow] })
+        await interaction.editReply({ embeds: [errorEmbed], components: interaction.message.components })
+      }
+    }
+
+    if (interaction.customId.startsWith('server_start_')) {
+      const key = interaction.customId.replace('server_start_', '')
+      const app = steamApps.find(a => a.key === key)
+      if (!app) return interaction.reply({ content: 'Server not found.', ephemeral: true })
+
+      const firstEmbed = interaction.message.embeds[0]
+      const currentEmbed = firstEmbed ? EmbedBuilder.from(firstEmbed) : new EmbedBuilder().setTitle('Server Status').setColor('#3498db')
+      currentEmbed.setFooter({ text: 'Starting server... please wait.' })
+
+      const disabledButtons = (interaction.message.components[0]?.components || []).map(btn =>
+        ButtonBuilder.from(btn).setDisabled(true)
+      )
+      const disabledRow = new ActionRowBuilder().addComponents(disabledButtons)
+
+      await interaction.update({ embeds: [currentEmbed], components: [disabledRow] })
+
+      try {
+        await startServerProcess(app, {
+          channelId: interaction.channelId,
+          guildId: interaction.guildId
+        })
+        const payload = await fetchStatusPayload(app)
+        await interaction.editReply(payload)
+      } catch (err) {
+        logger.error(`Start button error: ${err.message}`)
+        const errorEmbed = EmbedBuilder.from(currentEmbed).setFooter({ text: `Failed to start: ${err.message}` })
+        await interaction.editReply({ embeds: [errorEmbed], components: interaction.message.components })
+      }
+    }
+
+    if (interaction.customId.startsWith('server_stop_')) {
+      const key = interaction.customId.replace('server_stop_', '')
+      const app = steamApps.find(a => a.key === key)
+      if (!app) return interaction.reply({ content: 'Server not found.', ephemeral: true })
+
+      const stopResult = await stopServerProcess(app, { force: isAdmin })
+      if (!stopResult.success && stopResult.reason === 'players_online') {
+        return interaction.reply({
+          content: `⚠️ Cannot stop: There are currently **${stopResult.playerCount}** player(s) online. Only administrators can force stop.`,
+          ephemeral: true
+        })
+      }
+
+      const firstEmbed = interaction.message.embeds[0]
+      const currentEmbed = firstEmbed ? EmbedBuilder.from(firstEmbed) : new EmbedBuilder().setTitle('Server Status').setColor('#3498db')
+      currentEmbed.setFooter({ text: 'Stopping server... please wait.' })
+
+      const disabledButtons = (interaction.message.components[0]?.components || []).map(btn =>
+        ButtonBuilder.from(btn).setDisabled(true)
+      )
+      const disabledRow = new ActionRowBuilder().addComponents(disabledButtons)
+
+      await interaction.update({ embeds: [currentEmbed], components: [disabledRow] })
+
+      try {
+        const payload = await fetchStatusPayload(app)
+        await interaction.editReply(payload)
+      } catch (err) {
+        logger.error(`Stop button error: ${err.message}`)
+        const errorEmbed = EmbedBuilder.from(currentEmbed).setFooter({ text: `Failed to stop: ${err.message}` })
+        await interaction.editReply({ embeds: [errorEmbed], components: interaction.message.components })
       }
     }
 
@@ -551,6 +690,7 @@ module.exports = {
     // --- SUBCOMMAND: STATUS ---
     if (sub === 'status') {
       try {
+        trackServerChannel(app.key, interaction.channelId, interaction.guildId)
         const payload = await fetchStatusPayload(app)
         return interaction.editReply(payload)
       } catch (err) {
@@ -559,10 +699,64 @@ module.exports = {
       }
     }
 
+    // --- SUBCOMMAND: START ---
+    if (sub === 'start') {
+      try {
+        const startResult = await startServerProcess(app, {
+          channelId: interaction.channelId,
+          guildId: interaction.guildId
+        })
+        const payload = await fetchStatusPayload(app)
+        if (startResult.alreadyRunning) {
+          payload.content = `ℹ️ **${app.name}** server is already running.`
+        } else {
+          payload.content = `▶️ Started **${app.name}** server process. Initializing...`
+        }
+        return interaction.editReply(payload)
+      } catch (err) {
+        logger.error(`Start error: ${err.message}`)
+        return interaction.editReply(`❌ Error starting server: ${err.message}`)
+      }
+    }
+
+    // --- SUBCOMMAND: STOP ---
+    if (sub === 'stop') {
+      const force = interaction.options.getBoolean('force') || false
+      const isAdmin = interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)
+
+      if (force && !isAdmin) {
+        return interaction.editReply('❌ Error: Only administrators can use the `force` option.')
+      }
+
+      try {
+        const stopResult = await stopServerProcess(app, { force })
+        if (!stopResult.success) {
+          if (stopResult.reason === 'players_online') {
+            return interaction.editReply(
+              `⚠️ **Abort**: There are currently **${stopResult.playerCount}** player(s) online.\n` +
+              (isAdmin ? 'Use `force: true` to override.' : 'Empty server required for non-admins.')
+            )
+          }
+          return interaction.editReply(`❌ Error stopping server: ${stopResult.error || 'Unknown error'}`)
+        }
+
+        const payload = await fetchStatusPayload(app)
+        if (stopResult.alreadyStopped) {
+          payload.content = `ℹ️ **${app.name}** server is already stopped.`
+        } else {
+          payload.content = `⏹️ Stopped **${app.name}** server process.`
+        }
+        return interaction.editReply(payload)
+      } catch (err) {
+        logger.error(`Stop error: ${err.message}`)
+        return interaction.editReply(`❌ Error stopping server: ${err.message}`)
+      }
+    }
+
     // --- SUBCOMMAND: UPDATE ---
     if (sub === 'update') {
       const force = interaction.options.getBoolean('force') || false
-      const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.Administrator)
+      const isAdmin = interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)
 
       if (force && !isAdmin) {
         return interaction.editReply('❌ Error: Only administrators can use the `force` option.')

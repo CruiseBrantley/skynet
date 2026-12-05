@@ -65,15 +65,15 @@ describe('Chat Command - Multi-Turn Hallucination Gauntlet', () => {
   test('STRIKE THREE: Should block persistent hallucinations across 3 followup turns', async () => {
     // T1: Send Embed
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { role: 'assistant', content: 'Sure: <<<RUN_COMMAND: {"command": "send_embed", "title": "Poltergeist"}>>>' }
+      message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'send_embed', arguments: { title: 'Poltergeist' } } }] }
     })
     // T2: Hallucination - AI tries to send same embed again
       .mockResolvedValueOnce({
-        message: { role: 'assistant', content: 'I should also make sure you saw this: <<<RUN_COMMAND: {"command": "send_embed", "title": "Ghost"}>>>' }
+        message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'send_embed', arguments: { title: 'Ghost' } } }] }
       })
     // T3: Hallucination - AI tries again
       .mockResolvedValueOnce({
-        message: { role: 'assistant', content: 'Still thinking... <<<RUN_COMMAND: {"command": "send_embed", "title": "Apparition"}>>>' }
+        message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'send_embed', arguments: { title: 'Apparition' } } }] }
       })
     // T4: Cleanup
       .mockResolvedValueOnce({
@@ -90,9 +90,9 @@ describe('Chat Command - Multi-Turn Hallucination Gauntlet', () => {
 
   test('CASE-INSENSITIVE: Should block "SEND_EMBED" if "send_embed" was already fired', async () => {
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { role: 'assistant', content: 'Here: <<<RUN_COMMAND: {"command": "send_embed", "title": "1"}>>>' }
+      message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'send_embed', arguments: { title: '1' } } }] }
     }).mockResolvedValueOnce({
-      message: { role: 'assistant', content: 'Again: <<<RUN_COMMAND: {"command": "SEND_EMBED", "title": "2"}>>>' }
+      message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'SEND_EMBED', arguments: { title: '2' } } }] }
     }).mockResolvedValueOnce({
       message: { role: 'assistant', content: 'Done.' }
     })

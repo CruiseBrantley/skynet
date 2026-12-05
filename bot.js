@@ -8,11 +8,18 @@ const loginFirebase = require('./firebase-login')
 const { initCore } = require('./core')
 const { DiscordAdapter } = require('./adapters/discord')
 const { setupServer } = require('./server/server')
+const { YT_DLP_UPDATE_CMD } = require('./util/paths')
 
 // Startup housekeeping: sync YouTube cookies from Safari
 exec('bash scripts/sync-youtube-cookies.sh', (err) => {
   if (err) logger.error(`YouTube cookie sync failed: ${err.message}`)
   else logger.info('YouTube cookies synced successfully from Safari.')
+})
+
+// Startup housekeeping: check for yt-dlp updates
+exec(YT_DLP_UPDATE_CMD, (err, stdout) => {
+  if (err) logger.warn(`yt-dlp update check failed: ${err.message}`)
+  else logger.info(`yt-dlp update check: ${stdout.trim().split('\n')[0]}`)
 })
 
 // Startup housekeeping: purge temp_music directory

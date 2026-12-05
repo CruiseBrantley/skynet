@@ -53,10 +53,16 @@ describe('AgentLoop — Action Management Tools', () => {
   let mockOllama
   let mockExecutor
 
-  // Helper: make the background LLM return a specific RUN_COMMAND, then NOOP
+  // Helper: make the background LLM return a specific native tool call, then NOOP
   const withCommand = (cmdJson) => {
+    const { command, ...args } = cmdJson
     mockOllama.queryLocalOrRemote
-      .mockResolvedValueOnce({ message: { content: `<<<RUN_COMMAND: ${JSON.stringify(cmdJson)}>>>` } })
+      .mockResolvedValueOnce({
+        message: {
+          content: '',
+          tool_calls: [{ function: { name: command, arguments: args } }]
+        }
+      })
       .mockResolvedValueOnce({ message: { content: 'NOOP' } })
   }
 
@@ -293,6 +299,57 @@ describe('AgentLoop — Action Management Tools', () => {
 
       const recent = loop.status.recentActions
       expect(recent.some(r => r.includes('delete_action') && r.includes('my_action'))).toBe(true)
+    })
+  })
+
+  describe('secondary Ollama health check', () => {
+    const origHost = process.env.OLLAMA_SECONDARY_HOST
+    const origOwner = process.env.OWNER_ID
+
+    beforeEach(() => {
+      process.env.OLLAMA_SECONDARY_HOST = '192.168.50.100'
+      process.env.OWNER_ID = 'owner-1'
+      loop._secondaryOllamaState = { downSince: null, alertedAt: null }
+    })
+
+    afterEach(() => {
+      if (origHost === undefined) delete process.env.OLLAMA_SECONDARY_HOST
+      else process.env.OLLAMA_SECONDARY_HOST = origHost
+      if (origOwner === undefined) delete process.env.OWNER_ID
+      else process.env.OWNER_ID = origOwner
+      jest.restoreAllMocks()
+    })
+
+    test('tracks downtime, alerts owner after 2h, and sends recovery DM when back online', async () => {
+      const mockSend = jest.fn().mockResolvedValue({})
+      loop._bot = {
+        users: { fetch: jest.fn().mockResolvedValue({ send: mockSend }) }
+      }
+
+      const probeSpy = jest.spyOn(loop, '_probeTcpPort').mockResolvedValue(false)
+
+      // First failure: starts tracking, no DM yet
+      const r1 = await loop._checkSecondaryOllamaHealth()
+      expect(r1.status).toBe('down_tracking')
+      expect(mockSend).not.toHaveBeenCalled()
+
+      // Simulate 2.5 hours of downtime
+      loop._secondaryOllamaState.downSince = Date.now() - (2.5 * 60 * 60 * 1000)
+      const r2 = await loop._checkSecondaryOllamaHealth()
+      expect(r2.status).toBe('alerted')
+      expect(mockSend).toHaveBeenCalledWith(expect.stringContaining('192.168.50.100'))
+
+      // Subsequent check within 24h does not spam
+      const r3 = await loop._checkSecondaryOllamaHealth()
+      expect(r3.status).toBe('down_waiting')
+      expect(mockSend).toHaveBeenCalledTimes(1)
+
+      // Comes back online -> sends recovery DM
+      probeSpy.mockResolvedValue(true)
+      const r4 = await loop._checkSecondaryOllamaHealth()
+      expect(r4.status).toBe('online')
+      expect(mockSend).toHaveBeenCalledTimes(2)
+      expect(mockSend).toHaveBeenLastCalledWith(expect.stringContaining('back online'))
     })
   })
 })

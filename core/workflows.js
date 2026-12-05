@@ -188,29 +188,36 @@ class WorkflowEngine {
     // Clean out markdown asterisks/formatting for uniform matching
     const cleanText = text.replace(/[*_#`]/g, '')
 
-    // 1. Check for explicit "Current Patch: X.Y", "Patch X.Y is live", "Patch X.Y Live"
-    const explicitCurrentMatch = cleanText.match(/\b(?:current|live)\s+patch[:\s]+(?:patch\s*)?(?:v\s*)?(\d{1,2}\.\d{1,2})\b/i) ||
+    // 1. Check for explicit "Current Patch: X.Y", "Latest Patch Version: Patch X.Y", "Patch X.Y is live", "Patch X.Y Live"
+    const explicitCurrentMatch = cleanText.match(/\b(?:current|live|latest)\s+patch(?:\s+version)?[:\s]+(?:patch\s*)?(?:v\s*)?(\d{1,2}\.\d{1,2})\b/i) ||
                                 cleanText.match(/\bpatch\s*[:#-]?\s*(\d{1,2}\.\d{1,2})\s+(?:is\s+)?(?:now\s+)?live\b/i)
-    if (explicitCurrentMatch) return explicitCurrentMatch[1]
+    if (explicitCurrentMatch) {
+      const idx = explicitCurrentMatch.index
+      const follow = cleanText.substring(idx, Math.min(cleanText.length, idx + 80)).toLowerCase()
+      if (!/\b(?:pbe|preview|test\s*server|tentative|upcoming)\b/.test(follow)) {
+        return explicitCurrentMatch[1]
+      }
+    }
 
-    // 2. Extract all version candidates, but exclude any explicitly described as next/upcoming/scheduled
+    // 2. Extract all version candidates, but exclude any explicitly described as next/upcoming/scheduled/pbe
     const matches = Array.from(cleanText.matchAll(/\b(?:patch\s*[:#-]?\s*|v\s*)(\d{1,2}\.\d{1,2})\b/gi))
     if (matches.length === 0) return null
 
     const clauseDelims = /[·|;\n]/
     const futurePatterns = [
       /\b(?:next|upcoming|scheduled|pbe|preview|tentative|expected|planned|arriving|coming|future)\b/i,
-      /\b(?:will\s+release|releases\s+on|release\s+date|drops\s+on|slated\s+for|target\s+date)\b/i,
-      /\bon\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}\b/i,
+      /\b(?:will\s+release|releases\s+on|release\s+date|drops\s+on|slated\s+for|target\s+date|scheduled\s+for)\b/i,
+      /(?<!released\s+)\bon\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}\b/i,
       /\bin\s+\d+\s+(?:days?|weeks?|months?)\b/i,
-      /\b(?:tomorrow|next\s+week|next\s+month)\b/i
+      /\b(?:tomorrow|next\s+week|next\s+month)\b/i,
+      /\b(?:in\s+preview|on\s+(?:the\s+)?pbe|test\s*server)\b/i
     ]
 
     const validVersions = []
     for (const m of matches) {
       const idx = m.index
       const rawPrefix = cleanText.substring(Math.max(0, idx - 45), idx)
-      const rawSuffix = cleanText.substring(idx + m[0].length, Math.min(cleanText.length, idx + m[0].length + 55))
+      const rawSuffix = cleanText.substring(idx + m[0].length, Math.min(cleanText.length, idx + m[0].length + 65))
 
       // Limit prefix to after last clause delimiter
       const pParts = rawPrefix.split(clauseDelims)
@@ -220,13 +227,9 @@ class WorkflowEngine {
       const sParts = rawSuffix.split(clauseDelims)
       const suffix = sParts[0].toLowerCase()
 
-      // If explicitly marked live in its immediate clause, accept it
-      if (prefix.includes('live') || suffix.includes('live') || prefix.includes('current') || suffix.includes('current')) {
-        validVersions.push(m[1])
-        continue
-      }
-
       const windowText = `${prefix} ${suffix}`
+
+      // Future/PBE/preview checks ALWAYS take precedence over any live indicator
       if (futurePatterns.some(p => p.test(windowText))) {
         continue
       }
@@ -247,11 +250,77 @@ class WorkflowEngine {
     return validVersions[0]
   }
 
-  static hasMeaningfulPatchNotes (rawText) {
-    if (!rawText) return false
+  static extractPatchSummary (rawText, targetPatch = null) {
+    if (!rawText) return ''
     let text = typeof rawText === 'object'
       ? (rawText.summary || rawText.output || rawText.content || JSON.stringify(rawText))
       : String(rawText)
+
+    // Strip system directives, citations, instructions, and source footers
+    text = text
+      .replace(/\[SYSTEM:[\s\S]*?\]\s*/gi, '')
+      .replace(/\[SOURCE:[\s\S]*?\]\s*/gi, '')
+      .replace(/\s*\[INSTRUCTIONS\]:[\s\S]*$/gi, '')
+      .replace(/\s*\*\*Sources:\*\*[\s\S]*$/gi, '')
+      .replace(/\s*Sources:[\s\S]*$/gi, '')
+      .trim()
+
+    const patch = targetPatch || WorkflowEngine.extractVersionOrPatch(rawText)
+    const lines = text.split('\n')
+
+    const resultBullets = []
+    let skippingBlock = false
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      const trimmed = line.trim()
+      if (!trimmed) continue
+
+      const isTopLevelBullet = /^[*-]\s+/.test(line)
+      const isHeader = /^#{1,4}\s+/.test(trimmed)
+
+      if (isTopLevelBullet || isHeader) {
+        // Check if this top-level line is about a different patch or historical/cadence context
+        const patchVersionMatch = trimmed.match(/\b(?:patch\s*[:#-]?\s*|v\s*)(\d{1,2}\.\d{1,2})\b/i)
+        const otherPatch = patchVersionMatch && patch && patchVersionMatch[1] !== patch
+        const isHistoricalSection = /\b(?:previous\s+patch|earlier\s+patch|historical|patch\s*cadence|release\s*schedule|seasonal\s*context)\b/i.test(trimmed)
+
+        if (otherPatch || isHistoricalSection) {
+          skippingBlock = true
+          continue
+        } else {
+          skippingBlock = false
+        }
+      }
+
+      if (skippingBlock) {
+        continue
+      }
+
+      // Skip generic preamble lines that don't contain facts
+      if (/^based\s+on\s+the\s+retrieved\s+sources/i.test(trimmed)) continue
+      if (/^here\s+are\s+the\s+key/i.test(trimmed)) continue
+
+      // Skip redundant standalone "Latest Patch Version: Patch X.Y" line
+      if (/^[*-]\s+\*\*latest\s+patch\s+version:?\*\*/i.test(trimmed)) continue
+
+      resultBullets.push(line)
+    }
+
+    const filtered = resultBullets.join('\n').trim()
+    return filtered || text
+  }
+
+  static hasMeaningfulPatchNotes (rawText, targetPatch = null) {
+    if (!rawText) return false
+    const patch = targetPatch || WorkflowEngine.extractVersionOrPatch(rawText)
+    // Validate only the notes specific to the target patch, preventing older patch notes from giving false positives
+    const textToEvaluate = patch ? WorkflowEngine.extractPatchSummary(rawText, patch) : rawText
+    if (!textToEvaluate) return false
+
+    let text = typeof textToEvaluate === 'object'
+      ? (textToEvaluate.summary || textToEvaluate.output || textToEvaluate.content || JSON.stringify(textToEvaluate))
+      : String(textToEvaluate)
 
     // Strip system directives, citations, and instructions
     text = text
@@ -263,12 +332,12 @@ class WorkflowEngine {
     // Strip markdown formatting symbols
     const plainText = text.replace(/[*_#`~>]/g, '').trim()
 
-    // Reject anything shorter than 120 characters
-    if (plainText.length < 120) return false
+    // Reject anything shorter than 60 characters
+    if (plainText.length < 60) return false
 
     const lower = plainText.toLowerCase()
 
-    // Reject placeholder / error / unreleased phrases
+    // Reject placeholder / error / unreleased / PBE preview phrases
     const rejectionPhrases = [
       'no direct external web pages',
       'no patch notes',
@@ -281,7 +350,14 @@ class WorkflowEngine {
       'scheduled to release',
       'coming soon',
       'maintenance schedule',
-      'action executed successfully but returned no text'
+      'action executed successfully but returned no text',
+      'currently in preview',
+      'in preview on the pbe',
+      'on the pbe test server',
+      'preview on the pbe',
+      'pbe test server',
+      'tentative changes',
+      'pbe datamines'
     ]
     if (rejectionPhrases.some(phrase => lower.includes(phrase))) {
       return false
@@ -338,6 +414,9 @@ class WorkflowEngine {
           if (subPath && (subPath === 'patch' || subPath.endsWith('.patch') || subPath === 'version' || subPath.endsWith('.version'))) {
             return WorkflowEngine.extractVersionOrPatch(stepObj)
           }
+          if (subPath && (subPath === 'patchSummary' || subPath.endsWith('.patchSummary'))) {
+            return WorkflowEngine.extractPatchSummary(stepObj)
+          }
           if (subPath && (subPath === 'hasMeaningfulPatchNotes' || subPath.endsWith('.hasMeaningfulPatchNotes'))) {
             return WorkflowEngine.hasMeaningfulPatchNotes(stepObj)
           }
@@ -376,6 +455,9 @@ class WorkflowEngine {
           }
           if (subPath && (subPath === 'patch' || subPath.endsWith('.patch') || subPath === 'version' || subPath.endsWith('.version'))) {
             return WorkflowEngine.extractVersionOrPatch(stepObj)
+          }
+          if (subPath && (subPath === 'patchSummary' || subPath.endsWith('.patchSummary'))) {
+            return WorkflowEngine.extractPatchSummary(stepObj)
           }
           if (subPath && (subPath === 'hasMeaningfulPatchNotes' || subPath.endsWith('.hasMeaningfulPatchNotes'))) {
             return WorkflowEngine.hasMeaningfulPatchNotes(stepObj)
@@ -429,6 +511,10 @@ class WorkflowEngine {
           if (sPath && (sPath === 'patch' || sPath.endsWith('.patch') || sPath === 'version' || sPath.endsWith('.version'))) {
             const patch = WorkflowEngine.extractVersionOrPatch(stepObj)
             return patch !== null ? patch : ''
+          }
+          if (sPath && (sPath === 'patchSummary' || sPath.endsWith('.patchSummary'))) {
+            const summary = WorkflowEngine.extractPatchSummary(stepObj)
+            return summary !== null ? summary : ''
           }
           if (sPath && (sPath === 'hasMeaningfulPatchNotes' || sPath.endsWith('.hasMeaningfulPatchNotes'))) {
             return String(WorkflowEngine.hasMeaningfulPatchNotes(stepObj))

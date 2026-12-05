@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # Configuration
-PROJECT_DIR="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 YT_DLP="$PROJECT_DIR/tts_engine/piper_venv/bin/yt-dlp"
 COOKIE_FILE="$PROJECT_DIR/youtube_cookies.txt"
 

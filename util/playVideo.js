@@ -5,7 +5,7 @@ const fs = require('fs')
 const play = require('play-dl')
 const logger = require('../logger')
 
-const { YT_DLP, COOKIE_FILE, FFMPEG, TEMP_DIR } = require('./paths')
+const { YT_DLP, YT_DLP_UPDATE_CMD, COOKIE_FILE, FFMPEG, TEMP_DIR } = require('./paths')
 
 let _voice
 function getVoice () {
@@ -33,10 +33,81 @@ function extractVideoId (url) {
 }
 
 /**
+ * Parse a timestamp string or number into seconds.
+ * Supports: 83, "83", "83.5", "1:23", "1:02:15", "1m23s", "1h2m3s", "45s".
+ * Returns null if empty or invalid.
+ */
+function parseTimestamp (input) {
+  if (input === null || input === undefined || input === '') return null
+  if (typeof input === 'number') {
+    return Number.isFinite(input) && input >= 0 ? input : null
+  }
+  const str = String(input).trim().toLowerCase()
+  if (!str) return null
+
+  // Plain numeric seconds (e.g. "83" or "83.5")
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const n = parseFloat(str)
+    return Number.isFinite(n) && n >= 0 ? n : null
+  }
+
+  // Colon format: mm:ss or hh:mm:ss (optional decimals on seconds)
+  if (/^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d+)?$/.test(str)) {
+    const parts = str.split(':').map(Number)
+    if (parts.some(p => !Number.isFinite(p) || p < 0)) return null
+    if (parts.length === 2) return parts[0] * 60 + parts[1]
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  }
+
+  // Shorthand format: 1h2m3s, 2m30s, 45s
+  const hmsMatch = str.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/)
+  if (hmsMatch && (hmsMatch[1] || hmsMatch[2] || hmsMatch[3])) {
+    const h = hmsMatch[1] ? parseInt(hmsMatch[1], 10) : 0
+    const m = hmsMatch[2] ? parseInt(hmsMatch[2], 10) : 0
+    const s = hmsMatch[3] ? parseFloat(hmsMatch[3]) : 0
+    return h * 3600 + m * 60 + s
+  }
+
+  return null
+}
+
+/**
+ * Extract start/end timestamps from YouTube URL query parameters (?t=, &start=, &end=).
+ */
+function extractTimestampsFromUrl (url) {
+  if (!url || typeof url !== 'string') return { startSeconds: null, endSeconds: null }
+  try {
+    const parsed = new URL(url)
+    const rawStart = parsed.searchParams.get('t') || parsed.searchParams.get('start')
+    const rawEnd = parsed.searchParams.get('end')
+    const startSeconds = parseTimestamp(rawStart)
+    const endSeconds = parseTimestamp(rawEnd)
+    return { startSeconds, endSeconds }
+  } catch {
+    return { startSeconds: null, endSeconds: null }
+  }
+}
+
+/**
+ * Format seconds into M:SS or H:MM:SS for display.
+ */
+function formatTimestamp (seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
+  const total = Math.floor(seconds)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+/**
  * Downloads a YouTube video's audio to a local temp file.
  * Returns the absolute path to the downloaded file.
  */
-async function downloadVideo (url, allowCookies = true) {
+async function downloadVideo (url, allowCookies = true, retriedUpdate = false) {
   const videoId = extractVideoId(url)
   if (!videoId) throw new Error('Could not extract video ID')
 
@@ -80,15 +151,29 @@ async function downloadVideo (url, allowCookies = true) {
         const isAuthError = errMsg.includes('Sign in to confirm') ||
                                     errMsg.includes('Sign in to view') ||
                                     errMsg.includes('not a bot')
+        const isOutdatedOrForbidden = (errMsg.includes('HTTP Error 403') ||
+                                      errMsg.includes('older than')) && !retriedUpdate
+
+        if (isOutdatedOrForbidden) {
+          logger.warn('YouTube 403 Forbidden or outdated binary detected. Attempting automatic yt-dlp update...')
+          try {
+            const { execSync } = require('child_process')
+            execSync(YT_DLP_UPDATE_CMD, { timeout: 60000 })
+            logger.info('yt-dlp updated successfully. Retrying download...')
+            return resolve(downloadVideo(url, allowCookies, true))
+          } catch (updateErr) {
+            logger.error(`Automatic yt-dlp update failed: ${updateErr.message}`)
+          }
+        }
 
         if (isAuthError && allowCookies) {
           logger.warn('YouTube bot detection triggered. Attempting automatic cookie re-sync...')
           try {
             const { execSync } = require('child_process')
-            execSync('python3 scripts/sync_youtube_cookies.py')
+            execSync('bash scripts/sync-youtube-cookies.sh')
             logger.info('YouTube cookies re-synced successfully. Retrying download...')
             // Retry with fresh cookies
-            return resolve(downloadVideo(url, true))
+            return resolve(downloadVideo(url, true, retriedUpdate))
           } catch (syncErr) {
             logger.error(`Automatic cookie re-sync failed: ${syncErr.message}`)
           }
@@ -96,7 +181,7 @@ async function downloadVideo (url, allowCookies = true) {
 
         if (allowCookies) {
           logger.warn('yt-dlp download failed with cookies (possibly rate-limited). Retrying without cookies...')
-          return resolve(downloadVideo(url, false))
+          return resolve(downloadVideo(url, false, retriedUpdate))
         }
         return reject(new Error(`yt-dlp download failed: ${err.message}`))
       }
@@ -164,12 +249,17 @@ async function analyzeLoudness (filePath) {
  * @param {string} url - The URL to play
  * @param {object} [opts]
  * @param {number} [opts.seekSeconds=0] - Start playback from this many seconds in.
+ * @param {number|null} [opts.endSeconds=null] - Optional end timestamp in seconds (stops playback cleanly for clips).
  * @param {number} [opts.bitrate=64000] - Target bitrate in bps (default 64k).
  * @param {object} [opts.loudnorm] - Measured loudness stats for linear normalization.
  * @returns {Promise<AudioResource>}
  */
-async function playVideo (url, { seekSeconds = 0, bitrate = 64000, loudnorm = null } = {}) {
-  logger.info(`Creating AudioResource for: ${url}${seekSeconds ? ` (seek: ${seekSeconds}s)` : ''} at ${Math.round(bitrate / 1000)}kbps`)
+async function playVideo (url, { seekSeconds = 0, endSeconds = null, bitrate = 64000, loudnorm = null } = {}) {
+  const validEnd = Number.isFinite(endSeconds) && endSeconds > seekSeconds ? endSeconds : null
+  const clipTag = validEnd !== null
+    ? ` (clip: ${seekSeconds}s-${validEnd}s)`
+    : (seekSeconds ? ` (seek: ${seekSeconds}s)` : '')
+  logger.info(`Creating AudioResource for: ${url}${clipTag} at ${Math.round(bitrate / 1000)}kbps`)
 
   try {
     const { createAudioResource, StreamType } = getVoice()
@@ -186,13 +276,20 @@ async function playVideo (url, { seekSeconds = 0, bitrate = 64000, loudnorm = nu
       })
     }
 
-    const audioFilter = `${EQ_FILTER}`
+    let audioFilter = `${EQ_FILTER}`
+    if (loudnorm && typeof loudnorm === 'object') {
+      const vals = [loudnorm.input_i, loudnorm.input_tp, loudnorm.input_lra, loudnorm.input_thresh, loudnorm.target_offset]
+      if (vals.every(v => v !== undefined && v !== null && Number.isFinite(Number(v)))) {
+        audioFilter = `${EQ_FILTER},loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=${loudnorm.input_i}:measured_TP=${loudnorm.input_tp}:measured_LRA=${loudnorm.input_lra}:measured_thresh=${loudnorm.input_thresh}:offset=${loudnorm.target_offset}:linear=true`
+      }
+    }
 
     // Use ffmpeg to stream from the local file (allows for easy seeking and stable transcoding)
     // High-Reliability Mode: Use Raw PCM (s16le) to avoid any container or demuxing issues.
     const ffmpegArgs = [
       '-ss', String(seekSeconds),
       '-i', sourcePath,
+      ...(validEnd !== null ? ['-t', String(validEnd - seekSeconds)] : []),
       '-vn',
       '-af', audioFilter,
       '-f', 's16le',
@@ -259,3 +356,6 @@ module.exports = playVideo
 module.exports.extractVideoId = extractVideoId
 module.exports.downloadVideo = downloadVideo
 module.exports.analyzeLoudness = analyzeLoudness
+module.exports.parseTimestamp = parseTimestamp
+module.exports.extractTimestampsFromUrl = extractTimestampsFromUrl
+module.exports.formatTimestamp = formatTimestamp

@@ -86,7 +86,8 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
       .mockResolvedValueOnce({
         message: {
           role: 'assistant',
-          content: '<<<RUN_COMMAND: {"command": "vote", "subcommand": "list"}>>>'
+          content: '',
+          tool_calls: [{ function: { name: 'vote', arguments: { subcommand: 'list' } } }]
         }
       })
       .mockResolvedValueOnce({
@@ -126,7 +127,8 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
       .mockResolvedValueOnce({
         message: {
           role: 'assistant',
-          content: '<<<RUN_COMMAND: {"command": "vote"}>>>'
+          content: '',
+          tool_calls: [{ function: { name: 'vote', arguments: {} } }]
         }
       })
       .mockResolvedValueOnce({
@@ -158,7 +160,8 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
       .mockResolvedValueOnce({
         message: {
           role: 'assistant',
-          content: '<<<RUN_COMMAND: {"command": "dbtest"}>>>'
+          content: '',
+          tool_calls: [{ function: { name: 'dbtest', arguments: {} } }]
         }
       })
       .mockResolvedValueOnce({
@@ -187,7 +190,8 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
       .mockResolvedValueOnce({
         message: {
           role: 'assistant',
-          content: '<<<RUN_COMMAND: {"command": "paramtest", "params": {"option": "wrapped_val"}}>>>'
+          content: '',
+          tool_calls: [{ function: { name: 'paramtest', arguments: { params: { option: 'wrapped_val' } } } }]
         }
       })
       .mockResolvedValueOnce({
@@ -221,7 +225,8 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
       .mockResolvedValueOnce({
         message: {
           role: 'assistant',
-          content: '<<<RUN_COMMAND: {"command": "booltest", "enabled": "true", "visible": 1}>>>'
+          content: '',
+          tool_calls: [{ function: { name: 'booltest', arguments: { enabled: 'true', visible: 1 } } }]
         }
       })
       .mockResolvedValueOnce({
@@ -242,9 +247,17 @@ describe('chat.js — Autonomous Subcommand Execution', () => {
   test('successfully falls back to ActionExecutor for dynamic actions', async () => {
     const mockInteraction = makeInteraction('test action')
 
-    ollama.queryOllamaWithContext.mockResolvedValue({
-      message: { role: 'assistant', content: '<<<RUN_COMMAND: {"command": "send_message", "content": "hello"}>>>' }
-    })
+    ollama.queryOllamaWithContext
+      .mockResolvedValueOnce({
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ function: { name: 'send_message', arguments: { content: 'hello' } } }]
+        }
+      })
+      .mockResolvedValueOnce({
+        message: { role: 'assistant', content: 'Sent.' }
+      })
 
     await chatCmd.execute(mockInteraction)
 

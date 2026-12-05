@@ -4,6 +4,107 @@ const { fetchPageText, extractUrls } = require('../summarize')
 const { queryOllama } = require('../ollama')
 const logger = require('../../logger')
 
+const SEARXNG_TIMEOUT_MS = 3500
+const PAGE_FETCH_TIMEOUT_MS = 1800
+const WIKI_TIMEOUT_MS = 1500
+const DISTILL_THRESHOLD_CHARS = 6500
+
+/**
+ * Primary fast local meta-search via self-hosted SearXNG JSON API.
+ * Returns { results, answers, infoboxes } or null if unconfigured/unavailable.
+ */
+async function searchViaSearXNG (query) {
+  const baseUrl = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '')
+  if (!baseUrl) return null
+
+  try {
+    const start = Date.now()
+    const res = await axios.get(`${baseUrl}/search`, {
+      params: {
+        q: query,
+        format: 'json',
+        language: 'en'
+      },
+      timeout: SEARXNG_TIMEOUT_MS
+    })
+
+    const data = res?.data
+    if (!data || !Array.isArray(data.results)) return null
+
+    const seen = new Set()
+    const results = []
+    for (const r of data.results) {
+      const link = r.url || ''
+      if (!link || seen.has(link)) continue
+      seen.add(link)
+      results.push({
+        title: (r.title || '').trim(),
+        link,
+        snippet: (r.content || '').trim()
+      })
+      if (results.length >= 6) break
+    }
+
+    const answers = Array.isArray(data.answers) ? data.answers.filter(Boolean).slice(0, 3) : []
+    const infoboxes = Array.isArray(data.infoboxes) ? data.infoboxes.slice(0, 2) : []
+
+    if (results.length === 0 && answers.length === 0 && infoboxes.length === 0) {
+      return null
+    }
+
+    logger.info(`web_search: SearXNG returned ${results.length} results in ${Date.now() - start}ms`)
+    return { results, answers, infoboxes }
+  } catch (err) {
+    logger.info(`web_search: SearXNG unavailable (${err.message}); falling back`)
+    return null
+  }
+}
+
+/**
+ * Time-bounded Wikipedia lookup that never stalls the main search path.
+ */
+async function lookupWikipedia (query) {
+  const cleanSearchTerm = query.replace(/https?:\/\/[^\s]+/gi, '').trim()
+  if (cleanSearchTerm.length <= 2) return []
+
+  const fetchWiki = async () => {
+    const searchRes = await wiki.search(cleanSearchTerm, { limit: 2 }).catch(() => null)
+    if (!searchRes || !searchRes.results || searchRes.results.length === 0) return []
+
+    const summaries = await Promise.all(
+      searchRes.results.slice(0, 2).map(async (item) => {
+        try {
+          const page = await wiki.summary(item.title).catch(() => null)
+          if (page && page.extract) {
+            return {
+              source: `Wikipedia: ${page.title} (${page.content_urls?.desktop?.page || item.title})`,
+              content: page.extract.substring(0, 1200)
+            }
+          }
+        } catch (e) {}
+        return null
+      })
+    )
+    return summaries.filter(Boolean)
+  }
+
+  let timer
+  try {
+    return await Promise.race([
+      fetchWiki(),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve([]), WIKI_TIMEOUT_MS)
+        if (timer.unref) timer.unref()
+      })
+    ])
+  } catch (wikiErr) {
+    logger.info(`web_search: Wikipedia lookup skipped: ${wikiErr.message}`)
+    return []
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /**
  * Secondary fallback to Google Search Grounding (Gemini API v1beta) when local URL/Wiki data is insufficient.
  */
@@ -47,7 +148,7 @@ async function searchViaGoogleGrounding (query) {
 
 module.exports = {
   name: 'web_search',
-  description: 'Fetches and extracts information from web pages, URLs, and encyclopedic reference data using local AI distillation.',
+  description: 'Searches the web and fetches page text/Wikipedia for news, patch notes, reviews, general research, or fallback when a direct API fails or does not exist. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first and fall back to web_search if needed.',
   schema: {
     query: 'The search query or target URL to investigate.'
   },
@@ -55,127 +156,154 @@ module.exports = {
     const query = params.query || params.message || params.url || ''
     if (!query) return '[SYSTEM: Error - No search query or URL provided.]'
 
+    const startTime = Date.now()
     logger.info(`Action: web_search executing for: "${query}"`)
 
     const extractedUrls = extractUrls(query)
     const contentSources = []
 
-    // 1. Direct Page Fetching for any explicit URLs
+    // 1. Direct Page Fetching for any explicit URLs (in parallel)
     if (extractedUrls.length > 0) {
-      for (const url of extractedUrls.slice(0, 3)) {
-        try {
-          logger.info(`web_search: Fetching page directly: ${url}`)
-          const pageText = await fetchPageText(url, 12000)
-          if (pageText && pageText.length > 100) {
-            contentSources.push({
-              source: url,
-              content: pageText.substring(0, 8000)
-            })
+      const directPages = await Promise.all(
+        extractedUrls.slice(0, 3).map(async (url) => {
+          try {
+            logger.info(`web_search: Fetching page directly: ${url}`)
+            const pageText = await fetchPageText(url, 8000)
+            if (pageText && pageText.length > 100) {
+              return {
+                source: url,
+                content: pageText.substring(0, 8000)
+              }
+            }
+          } catch (fetchErr) {
+            logger.warn(`web_search: Failed to fetch ${url}: ${fetchErr.message}`)
           }
-        } catch (fetchErr) {
-          logger.warn(`web_search: Failed to fetch ${url}: ${fetchErr.message}`)
-        }
-      }
+          return null
+        })
+      )
+      directPages.filter(Boolean).forEach(p => contentSources.push(p))
     }
 
-    // 2. Live Web Search via Headless Browser (DuckDuckGo HTML)
+    // 2. Live Web Search (SearXNG primary -> Puppeteer fallback) + Wikipedia in parallel
     if (contentSources.length === 0) {
-      try {
-        const puppeteerSearch = require('../puppeteerSearch')
-        logger.info(`web_search: Launching headless browser search for "${query}"...`)
-        const searchResults = await puppeteerSearch.performSearch(query)
-        if (searchResults && searchResults.length > 0) {
-          for (const item of searchResults.slice(0, 5)) {
-            contentSources.push({
-              source: `Web Result: ${item.title} (${item.link})`,
-              content: item.snippet
+      const webSearchPromise = (async () => {
+        const localSources = []
+        let searchResults = []
+
+        const searx = await searchViaSearXNG(query)
+        if (searx) {
+          for (const answer of searx.answers) {
+            localSources.push({
+              source: 'Instant Answer',
+              content: typeof answer === 'string' ? answer : JSON.stringify(answer)
             })
           }
+          for (const box of searx.infoboxes) {
+            if (box.content) {
+              localSources.push({
+                source: `Infobox: ${box.infobox || query}`,
+                content: box.content.substring(0, 1200)
+              })
+            }
+          }
+          searchResults = searx.results
+        } else {
+          try {
+            const puppeteerSearch = require('../puppeteerSearch')
+            logger.info(`web_search: Launching headless browser search for "${query}"...`)
+            searchResults = await puppeteerSearch.performSearch(query) || []
+          } catch (pupErr) {
+            logger.info(`web_search: Headless browser search skipped: ${pupErr.message}`)
+          }
+        }
 
-          // Fetch full page text for top 2 links via fast HTTP (no heavy Puppeteer fallback)
-          const pagePromises = searchResults.slice(0, 2).map(async (item) => {
-            try {
-              if (item.link && item.link.startsWith('http')) {
-                const text = await fetchPageText(item.link, 6000, false)
+        if (searchResults.length > 0) {
+          for (const item of searchResults.slice(0, 6)) {
+            if (item.snippet) {
+              localSources.push({
+                source: `Web Result: ${item.title} (${item.link})`,
+                content: item.snippet
+              })
+            }
+          }
+
+          // Fetch full page text for top 2 non-Wikipedia links with a tight timeout
+          const pageCandidates = searchResults
+            .filter(item => item.link && item.link.startsWith('http') && !item.link.includes('wikipedia.org'))
+            .slice(0, 2)
+
+          const fetchedPages = await Promise.all(
+            pageCandidates.map(async (item) => {
+              try {
+                const text = await fetchPageText(item.link, PAGE_FETCH_TIMEOUT_MS, false)
                 if (text && text.length > 200) {
                   return {
                     source: `Article: ${item.title} (${item.link})`,
-                    content: text.substring(0, 3000)
+                    content: text.substring(0, 2000)
                   }
                 }
-              }
-            } catch (e) {}
-            return null
-          })
-
-          const fetchedPages = await Promise.all(pagePromises)
-          fetchedPages.filter(Boolean).forEach(p => contentSources.push(p))
+              } catch (e) {}
+              return null
+            })
+          )
+          fetchedPages.filter(Boolean).forEach(p => localSources.push(p))
         }
-      } catch (pupErr) {
-        logger.info(`web_search: Headless browser search skipped: ${pupErr.message}`)
-      }
+
+        return localSources
+      })()
+
+      const [webSources, wikiSources] = await Promise.all([
+        webSearchPromise,
+        lookupWikipedia(query)
+      ])
+
+      contentSources.push(...webSources, ...wikiSources)
     }
 
-    // 3. Wikipedia Search & Summary Reference
-    try {
-      const cleanSearchTerm = query.replace(/https?:\/\/[^\s]+/gi, '').trim()
-      if (cleanSearchTerm.length > 2) {
-        const searchRes = await wiki.search(cleanSearchTerm, { limit: 2 }).catch(() => null)
-        if (searchRes && searchRes.results && searchRes.results.length > 0) {
-          for (const item of searchRes.results.slice(0, 2)) {
-            try {
-              const page = await wiki.summary(item.title).catch(() => null)
-              if (page && page.extract) {
-                contentSources.push({
-                  source: `Wikipedia: ${page.title} (${page.content_urls?.desktop?.page || item.title})`,
-                  content: page.extract
-                })
-              }
-            } catch (e) {}
-          }
-        }
-      }
-    } catch (wikiErr) {
-      logger.info(`web_search: Wikipedia lookup skipped: ${wikiErr.message}`)
-    }
-
-    // 4. Fallback to Google Grounding if local sources were insufficient
+    // 3. Fallback to Google Grounding if local sources were insufficient
     if (contentSources.length === 0) {
       const grounded = await searchViaGoogleGrounding(query)
       if (grounded) {
+        logger.info(`web_search: Completed via Google Grounding in ${Date.now() - startTime}ms`)
         return `[SYSTEM: WEB SEARCH RESULTS (Google Grounding)]\n${grounded}\n\n[INSTRUCTIONS]: Use this real-time information to formulate your answer.`
       }
 
       return `[SYSTEM: WEB RESEARCH FINDINGS FOR "${query}"]\nNo direct external web pages or articles were retrieved. Rely on deep internal model reasoning to answer the query thoroughly.`
     }
 
-    // 5. Context Distillation & Fact Extraction via Local Model
+    // 4. Return structured results directly when compact; only distill huge payloads or when requested
     const combinedRaw = contentSources.map(s => `[SOURCE: ${s.source}]\n${s.content}`).join('\n\n---\n\n')
+    const needsDistillation = Boolean(params.distill) || combinedRaw.length > DISTILL_THRESHOLD_CHARS
 
-    try {
-      logger.info(`web_search: Distilling ${contentSources.length} sources via local model on 5090...`)
-      const distillationPrompt = `Extract the key technical facts, dates, specifications, and details relevant to the query: "${query}" from the retrieved raw sources below.\n\n` +
-        `Raw Sources:\n${combinedRaw.substring(0, 4000)}\n\n` +
-        'Respond with a concise, factual bulleted summary citing the relevant sources. Do not include conversational filler.'
+    if (needsDistillation) {
+      try {
+        logger.info(`web_search: Distilling ${contentSources.length} sources (${combinedRaw.length} chars) via local model...`)
+        const distillationPrompt = `Extract the key technical facts, dates, specifications, and details relevant to the query: "${query}" from the retrieved raw sources below.\n\n` +
+          `Raw Sources:\n${combinedRaw.substring(0, 8000)}\n\n` +
+          'Respond with a concise, factual bulleted summary citing the relevant sources. Do not include conversational filler.'
 
-      const distillRes = await queryOllama('/api/generate', {
-        prompt: distillationPrompt,
-        options: {
-          num_predict: 400,
-          temperature: 0.2
+        const distillRes = await queryOllama('/api/generate', {
+          prompt: distillationPrompt,
+          think: false,
+          options: {
+            num_predict: 400,
+            temperature: 0.2
+          }
+        })
+
+        const distilledText = (distillRes?.response || distillRes?.message?.content || '').trim()
+        if (distilledText && distilledText.length > 50) {
+          logger.info(`web_search: Completed with distillation in ${Date.now() - startTime}ms`)
+          return `[SYSTEM: WEB SEARCH RESULTS (Distilled Knowledge)]\n${distilledText}\n\n[INSTRUCTIONS]: Use this real-time distilled information to formulate your answer.`
         }
-      })
-
-      const distilledText = (distillRes?.response || distillRes?.message?.content || '').trim()
-      if (distilledText && distilledText.length > 50) {
-        return `[SYSTEM: WEB SEARCH RESULTS (Distilled Knowledge)]\n${distilledText}\n\n[INSTRUCTIONS]: Use this real-time distilled information to formulate your answer.`
+      } catch (distillErr) {
+        logger.warn(`web_search: Local distillation failed: ${distillErr.message}; using raw extracts`)
       }
-    } catch (distillErr) {
-      logger.warn(`web_search: Local distillation failed: ${distillErr.message}; using raw extracts`)
     }
 
-    // Fallback: Return raw excerpts directly
-    return `[SYSTEM: WEB SEARCH RESULTS (Raw Extracts)]\n${combinedRaw.substring(0, 4000)}\n\n[INSTRUCTIONS]: Use this real-time information to formulate your answer.`
+    logger.info(`web_search: Completed with ${contentSources.length} sources in ${Date.now() - startTime}ms`)
+    return `[SYSTEM: WEB SEARCH RESULTS]\n${combinedRaw.substring(0, 6000)}\n\n[INSTRUCTIONS]: Use this real-time information to formulate your answer.`
   },
+  searchViaSearXNG,
   searchViaGoogleGrounding
 }

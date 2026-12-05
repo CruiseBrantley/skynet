@@ -8,17 +8,54 @@ const logger = require('../logger')
 const musicManager = require('../util/MusicManager')
 const musicUI = require('../util/MusicUI')
 const youtube = require('../util/YouTubeMetadata')
+const { parseTimestamp, extractTimestampsFromUrl, formatTimestamp } = require('../util/playVideo')
 
 // ── Subcommand handlers ──
 
 async function handlePlay (interaction) {
   const query = interaction.options.getString('query')
+  const rawStart = interaction.options.getString?.('start') ?? null
+  const rawEnd = interaction.options.getString?.('end') ?? null
+  const rawDuration = interaction.options.getString?.('duration') ?? null
   const channel = interaction.options.getChannel('channel') ||
         interaction.guild.channels.cache.get(interaction.member?.voice?.channelId)
 
   if (!channel) {
     return interaction.reply({
       content: 'You need to be in a voice channel or specify one.',
+      flags: [64]
+    })
+  }
+
+  const urlTs = extractTimestampsFromUrl(query)
+  const startSeconds = rawStart !== null && rawStart !== '' ? parseTimestamp(rawStart) : urlTs.startSeconds
+  let endSeconds = rawEnd !== null && rawEnd !== '' ? parseTimestamp(rawEnd) : urlTs.endSeconds
+  const durationSeconds = rawDuration !== null && rawDuration !== '' ? parseTimestamp(rawDuration) : null
+
+  if (rawStart && startSeconds === null) {
+    return interaction.reply({
+      content: `Invalid start timestamp "${rawStart}". Use formats like \`1:20\`, \`80\`, or \`1m20s\`.`,
+      flags: [64]
+    })
+  }
+  if (rawEnd && endSeconds === null) {
+    return interaction.reply({
+      content: `Invalid end timestamp "${rawEnd}". Use formats like \`1:55\`, \`115\`, or \`1m55s\`.`,
+      flags: [64]
+    })
+  }
+  if (rawDuration && (durationSeconds === null || durationSeconds <= 0)) {
+    return interaction.reply({
+      content: `Invalid duration "${rawDuration}". Use formats like \`15s\`, \`30\`, or \`1:30\`.`,
+      flags: [64]
+    })
+  }
+  if (endSeconds === null && durationSeconds !== null) {
+    endSeconds = (startSeconds || 0) + durationSeconds
+  }
+  if (endSeconds !== null && endSeconds <= (startSeconds || 0)) {
+    return interaction.reply({
+      content: `End timestamp (${formatTimestamp(endSeconds)}) must be after start timestamp (${formatTimestamp(startSeconds || 0)}).`,
       flags: [64]
     })
   }
@@ -47,12 +84,14 @@ async function handlePlay (interaction) {
       const track = await youtube.getVideoInfo(query)
       tracks = [track]
     } else {
-      // Search term
-      const results = await youtube.search(query, 1)
-      if (!results.length) {
+      // Search term (System 1 selects the exact official original track)
+      const bestTrack = typeof youtube.searchBest === 'function'
+        ? await youtube.searchBest(query, 5)
+        : (await youtube.search(query, 1))[0]
+      if (!bestTrack) {
         return interaction.editReply(`No results found for **${query}**.`)
       }
-      tracks = [results[0]]
+      tracks = [bestTrack]
     }
 
     const fakeInteraction = {
@@ -88,7 +127,14 @@ async function handlePlay (interaction) {
         }, 5000)
       }
     } else {
-      const track = tracks[0]
+      const track = {
+        ...tracks[0],
+        ...(startSeconds !== null ? { startSeconds } : {}),
+        ...(endSeconds !== null ? { endSeconds } : {})
+      }
+      const clipLabel = (startSeconds !== null || endSeconds !== null)
+        ? ` [${formatTimestamp(startSeconds || 0)}${endSeconds !== null ? `–${formatTimestamp(endSeconds)}` : '–end'}]`
+        : ''
       const queue = await musicManager.enqueue(fakeInteraction, track, interaction.user)
       interaction.client.user.setActivity('YouTube.')
 
@@ -98,7 +144,7 @@ async function handlePlay (interaction) {
 
       if (isQueued && isActive) {
         await interaction.editReply({
-          content: `📋 Queued **${track.title}** at position **#${upcoming.length}**.`,
+          content: `📋 Queued **${track.title}**${clipLabel} at position **#${upcoming.length}**.`,
           flags: [4096]
         })
         setTimeout(() => {
@@ -108,10 +154,14 @@ async function handlePlay (interaction) {
       }
 
       // This track is now playing (AIO Unification)
-      const enriched = await youtube.getVideoInfo(track.url)
+      const enriched = {
+        ...(await youtube.getVideoInfo(track.url)),
+        ...(startSeconds !== null ? { startSeconds } : {}),
+        ...(endSeconds !== null ? { endSeconds } : {})
+      }
       const stats = { volume: queue.volume, bitrate: queue.bitrate }
       const displayState = musicUI.buildFullDisplayState(
-        enriched, [...queue.queue], 0, false, queue.autoplay, stats, null
+        enriched, [...queue.queue], startSeconds || 0, false, queue.autoplay, stats, null
       )
 
       const msg = await interaction.editReply(displayState)
@@ -324,7 +374,7 @@ module.exports = {
     .setDescription('Play, search, and control music')
     .addSubcommand(sub =>
       sub.setName('play')
-        .setDescription('Play a URL or search term (adds to queue)')
+        .setDescription('Play a URL, clip section, or search term (adds to queue)')
         .addStringOption(opt =>
           opt.setName('query')
             .setDescription('YouTube URL, playlist URL, or search term')
@@ -333,6 +383,18 @@ module.exports = {
           opt.setName('channel')
             .setDescription('Voice channel to join')
             .addChannelTypes(2)
+            .setRequired(false))
+        .addStringOption(opt =>
+          opt.setName('start')
+            .setDescription('Optional clip start timestamp (e.g. 1:20, 80, 1m20s)')
+            .setRequired(false))
+        .addStringOption(opt =>
+          opt.setName('end')
+            .setDescription('Optional clip end timestamp (e.g. 1:55, 115, 1m55s)')
+            .setRequired(false))
+        .addStringOption(opt =>
+          opt.setName('duration')
+            .setDescription('Optional clip length from start/URL timestamp (e.g. 15s, 30, 1:30)')
             .setRequired(false))
     )
     .addSubcommand(sub =>

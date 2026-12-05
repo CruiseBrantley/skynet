@@ -2,6 +2,13 @@ jest.mock('../util/ollama', () => ({
   queryOllama: jest.fn().mockResolvedValue({ response: 'Test Suggestion' })
 }))
 
+jest.mock('../util/System1Gatekeeper', () => ({
+  client: {
+    systemOne: jest.fn()
+  }
+}))
+
+const gatekeeper = require('../util/System1Gatekeeper')
 const youtube = require('../util/YouTubeMetadata')
 
 describe('YouTube Deduplication', () => {
@@ -14,6 +21,18 @@ describe('YouTube Deduplication', () => {
   ]
 
   beforeEach(() => {
+    jest.clearAllMocks()
+    gatekeeper.client.systemOne.mockImplementation(async ({ state }) => {
+      const candidateSection = state.split('[CANDIDATE TRACK]:')[1] || ''
+      const isDup = candidateSection.includes('Never Gonna Give You Up') || candidateSection.includes('Blinding Lights')
+      const isVar = candidateSection.includes('Cover') || candidateSection.includes('Instrumental')
+      return {
+        answers: {
+          is_duplicate: { noul: isDup ? 0.96 : 0.04 },
+          is_unwanted_variant: { noul: isVar ? 0.92 : 0.04 }
+        }
+      }
+    })
     // Mock search to return specific results
     searchSpy = jest.spyOn(youtube, 'search')
     infoSpy = jest.spyOn(youtube, 'getVideoInfo')

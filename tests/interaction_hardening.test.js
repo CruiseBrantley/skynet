@@ -53,9 +53,12 @@ describe('Unified Interaction Hardening Suite', () => {
     }
   })
 
-  test('Case 1: Standard Tagged Command', async () => {
+  test('Case 1: Standard Native Tool Call', async () => {
     queryOllamaWithContext.mockResolvedValueOnce({
-      message: { content: '<<<RUN_COMMAND: {"command": "send_embed", "params": {"title": "Test"}}>>>' }
+      message: {
+        content: '',
+        tool_calls: [{ function: { name: 'send_embed', arguments: { title: 'Test' } } }]
+      }
     })
     queryOllamaWithContext.mockResolvedValueOnce({
       message: { content: 'Acknowledged.' }
@@ -64,9 +67,8 @@ describe('Unified Interaction Hardening Suite', () => {
     await chat.execute(mockInteraction, {})
 
     expect(executor.executeAction).toHaveBeenCalledWith('send_embed', expect.anything(), expect.anything())
-    // Verify it didn't just print the JSON
     expect(mockInteraction.editReply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.not.stringContaining('RUN_COMMAND')
+      content: expect.stringContaining('Acknowledged.')
     }))
   })
 
@@ -131,7 +133,10 @@ describe('Unified Interaction Hardening Suite', () => {
       })
 
       queryOllamaWithContext.mockResolvedValueOnce({
-        message: { content: '<<<RUN_COMMAND: {"command": "send_message", "params": {"message": "hi"}}>>>' }
+        message: {
+          content: '',
+          tool_calls: [{ function: { name: 'send_message', arguments: { message: 'hi' } } }]
+        }
       })
       queryOllamaWithContext.mockResolvedValueOnce({
         message: { content: 'All done.' }
@@ -196,5 +201,23 @@ describe('Unified Interaction Hardening Suite', () => {
 
     expect(isMentioned).toBe(false)
     expect(mockMessageEveryone.mentions.has).toHaveBeenCalledWith(botId, { ignoreEveryone: true, ignoreRoles: true })
+  })
+
+  test('Case 8: role mention ignores generic group roles and matches bot integration or named bot roles', () => {
+    const botId = '558428214805135370'
+    const botName = 'skynet'
+    const groupRole = { id: 'role_gamers', name: 'Gamers', tags: {} }
+    const botIntegrationRole = { id: 'role_skynet_bot', name: 'OtherName', tags: { bot_id: botId } }
+    const namedBotRole = { id: 'role_skynet_custom', name: 'Skynet', tags: {} }
+
+    const isMatch = (roleMap) => Boolean(
+      botId && roleMap?.size && (
+        Array.from(roleMap.values()).some(role => role.tags?.bot_id === botId || (botName && role.name && role.name.toLowerCase() === botName))
+      )
+    )
+
+    expect(isMatch(new Map([['role_gamers', groupRole]]))).toBe(false)
+    expect(isMatch(new Map([['role_skynet_bot', botIntegrationRole]]))).toBe(true)
+    expect(isMatch(new Map([['role_skynet_custom', namedBotRole]]))).toBe(true)
   })
 })

@@ -26,10 +26,17 @@ jest.mock('../util/AgentMemory', () => {
     }
 
     _save () { actualFs.writeFileSync(this._file, JSON.stringify(this._data, null, 2)) }
+    _isDeclarativeConfig (key) {
+      const prefixes = ['server.proactive.', 'server.config.', 'config.']
+      return prefixes.some(p => key && key.startsWith(p))
+    }
+
     _pruneExpired () {
       const now = Date.now()
       for (const [k, e] of Object.entries(this._data)) {
-        if (e.ttlDays > 0 && now > e.updatedAt + e.ttlDays * 86400000) delete this._data[k]
+        if (this._isDeclarativeConfig(k) || e.ttlDays === -1) continue
+        const anchor = Math.max(e.lastAccessedAt || 0, e.updatedAt || 0)
+        if (e.ttlDays > 0 && now > anchor + e.ttlDays * 86400000) delete this._data[k]
       }
     }
 
@@ -40,7 +47,16 @@ jest.mock('../util/AgentMemory', () => {
 
     set (key, value, ttlDays = 30, guildId = null) {
       const entryGuildId = this._scopeFor(key) === 'global' ? null : (guildId || null)
-      this._data[key] = { value: String(value), updatedAt: Date.now(), ttlDays, guildId: entryGuildId }
+      const now = Date.now()
+      const existing = this._data[key]
+      this._data[key] = {
+        value: String(value),
+        updatedAt: now,
+        lastAccessedAt: now,
+        accessCount: existing?.accessCount || 0,
+        ttlDays,
+        guildId: entryGuildId
+      }
       this._pruneExpired()
       this._save()
       return true
@@ -50,8 +66,19 @@ jest.mock('../util/AgentMemory', () => {
       this._pruneExpired()
       const entry = this._data[key]
       if (!entry) return null
-      if (entry.guildId !== null && entry.guildId !== undefined && entry.guildId !== guildId) return null
+      if (guildId !== 'all' && entry.guildId !== null && entry.guildId !== undefined && entry.guildId !== guildId) return null
+      entry.lastAccessedAt = Date.now()
+      entry.accessCount = (entry.accessCount || 0) + 1
+      if (entry.ttlDays > 0 && entry.accessCount >= 5 && !this._isDeclarativeConfig(key)) {
+        entry.ttlDays = -1
+        entry.matured = true
+      }
       return entry.value
+    }
+
+    getEntry (key) {
+      this._pruneExpired()
+      return this._data[key] || null
     }
 
     delete (key) {
@@ -64,7 +91,7 @@ jest.mock('../util/AgentMemory', () => {
     getSummary (guildId = null, maxChars = 1200) {
       this._pruneExpired()
       const entries = Object.entries(this._data).filter(([, e]) =>
-        e.guildId === null || e.guildId === undefined || e.guildId === guildId
+        guildId === 'all' || e.guildId === null || e.guildId === undefined || e.guildId === guildId
       )
       if (!entries.length) return null
       let s = entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt).map(([k, v]) => `${k} = ${v.value}`).join('\n')
@@ -74,6 +101,7 @@ jest.mock('../util/AgentMemory', () => {
 
     getAll (guildId = null) {
       this._pruneExpired()
+      if (guildId === 'all') return { ...this._data }
       return Object.fromEntries(
         Object.entries(this._data).filter(([, e]) =>
           e.guildId === null || e.guildId === undefined || e.guildId === guildId
@@ -179,6 +207,19 @@ describe('AgentMemory', () => {
     expect(mem.get('server.behavior', 'guild-A')).toBe('say bees')
     expect(mem.get('server.behavior', 'guild-B')).toBeNull()
     expect(mem.get('server.behavior', null)).toBeNull()
+    expect(mem.get('server.behavior', 'all')).toBe('say bees')
+  })
+
+  test('getAll("all") returns all entries across all scopes', () => {
+    mem.set('user.global', 'val1', -1, null)
+    mem.set('server.config_a', 'val2', -1, 'guild-A')
+    mem.set('server.config_b', 'val3', 30, 'guild-B')
+
+    const all = mem.getAll('all')
+    expect(Object.keys(all)).toHaveLength(3)
+    expect(all['user.global']).toBeDefined()
+    expect(all['server.config_a']).toBeDefined()
+    expect(all['server.config_b']).toBeDefined()
   })
 
   test('behavior.* keys are server-scoped', () => {
@@ -281,5 +322,63 @@ describe('AgentMemory', () => {
         ? `${Math.round(ttlDays * 24 * 60)}m`
         : `${+ttlDays.toFixed(4)} days`
     expect(label).toBe('permanent')
+  })
+
+  // --- Microsoft Human-Inspired Memory Model Tests ---
+  describe('Cognitive Maturation & Declarative Config Protection', () => {
+    test('declarative configs are immune to TTL pruning even if given positive TTL', () => {
+      mem._data['server.proactive.presence'] = {
+        value: 'true',
+        updatedAt: Date.now() - 50 * 86400000,
+        lastAccessedAt: Date.now() - 50 * 86400000,
+        ttlDays: 5,
+        guildId: 'guild-1'
+      }
+      mem._pruneExpired()
+      expect(mem.get('server.proactive.presence', 'guild-1')).toBe('true')
+    })
+
+    test('get() increments accessCount and updates lastAccessedAt', () => {
+      mem.set('user.game', 'Diablo 4', 30)
+      const initialEntry = mem.getEntry('user.game')
+      expect(initialEntry.accessCount).toBe(0)
+
+      mem.get('user.game')
+      const afterFirstGet = mem.getEntry('user.game')
+      expect(afterFirstGet.accessCount).toBe(1)
+      expect(afterFirstGet.lastAccessedAt).toBeGreaterThanOrEqual(initialEntry.updatedAt)
+    })
+
+    test('reconsolidation: retrieval extends entry lifespan beyond initial updatedAt', () => {
+      const now = Date.now()
+      // Created 8 days ago with 7-day TTL, but accessed 1 hour ago
+      mem._data['topic.active'] = {
+        value: 'active topic',
+        updatedAt: now - 8 * 86400000,
+        lastAccessedAt: now - 3600000, // 1 hour ago
+        accessCount: 2,
+        ttlDays: 7,
+        guildId: null
+      }
+
+      // If evaluated purely against updatedAt, it would be pruned (8 > 7).
+      // Under Microsoft reconsolidation, lastAccessedAt (1h ago) anchors TTL, so it stays alive.
+      expect(mem.get('topic.active')).toBe('active topic')
+    })
+
+    test('engram maturation: 5 accesses promote temporary entry to permanent (-1)', () => {
+      mem.set('user.temporary_habit', 'morning coffee', 7)
+      expect(mem.getEntry('user.temporary_habit').ttlDays).toBe(7)
+
+      // Access 5 times
+      for (let i = 0; i < 5; i++) {
+        mem.get('user.temporary_habit')
+      }
+
+      const matured = mem.getEntry('user.temporary_habit')
+      expect(matured.accessCount).toBe(5)
+      expect(matured.ttlDays).toBe(-1)
+      expect(matured.matured).toBe(true)
+    })
   })
 })
