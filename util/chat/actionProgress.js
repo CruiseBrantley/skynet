@@ -6,6 +6,20 @@
  *   -> active: "Reading frontend/src/App.module.css..."
  *   -> done: "Read frontend/src/App.module.css"
  */
+function formatUrlLabel (rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return 'endpoint'
+  try {
+    const u = new URL(rawUrl)
+    const host = u.hostname.replace(/^www\./, '')
+    const cleanPath = u.pathname && u.pathname !== '/'
+      ? u.pathname.replace(/\/+$/, '').slice(0, 42)
+      : ''
+    return cleanPath ? `${host}${cleanPath}` : host
+  } catch {
+    return rawUrl.slice(0, 48)
+  }
+}
+
 function formatActionDescription (name, args = {}, status = 'active') {
   const toolName = (name || '').toLowerCase().trim().replace(/^\/+/, '')
   const isDone = status === 'done'
@@ -28,10 +42,93 @@ function formatActionDescription (name, args = {}, status = 'active') {
       desc = isDone ? `Searched web for "${q}"` : `Searching web for "${q}"...`
       break
     }
+    case 'http_request': {
+      const target = formatUrlLabel(args.url || args.uri)
+      const method = (args.method || 'GET').toUpperCase()
+      const prefix = method === 'GET' ? '' : `${method} `
+      desc = isDone ? `Queried ${prefix}\`${target}\`` : `Querying ${prefix}\`${target}\`...`
+      break
+    }
     case 'fetch_web_content':
     case 'web_fetch': {
-      const u = args.url || 'web page'
+      const u = formatUrlLabel(args.url)
       desc = isDone ? `Fetched \`${u}\`` : `Fetching \`${u}\`...`
+      break
+    }
+    case 'fetch_feed': {
+      const target = formatUrlLabel(args.url || args.feed_url)
+      desc = isDone ? `Fetched feed from \`${target}\`` : `Fetching feed from \`${target}\`...`
+      break
+    }
+    case 'fetch_messages': {
+      const lim = args.limit ? ` (${args.limit})` : ''
+      desc = isDone ? `Read channel messages${lim}` : `Reading channel messages${lim}...`
+      break
+    }
+    case 'music': {
+      const op = (args.operation || 'play').toLowerCase()
+      if (op === 'play') {
+        const q = (args.query || args.url || 'track').toString().slice(0, 45)
+        const clip = args.start || args.end || args.duration
+          ? ` (${[args.start, args.end ? `to ${args.end}` : (args.duration ? `for ${args.duration}` : '')].filter(Boolean).join(' ')})`
+          : ''
+        desc = isDone ? `Queued "${q}"${clip}` : `Playing "${q}"${clip}...`
+      } else if (op === 'volume' && args.volume !== undefined) {
+        desc = isDone ? `Set volume to ${args.volume}%` : `Setting volume to ${args.volume}%...`
+      } else {
+        desc = isDone ? `Music: ${op}` : `Music: ${op}...`
+      }
+      break
+    }
+    case 'google_calendar': {
+      const op = (args.operation || 'list_events').replace(/_/g, ' ')
+      const target = args.summary || args.query ? ` ("${String(args.summary || args.query).slice(0, 35)}")` : ''
+      desc = isDone ? `Calendar: ${op}${target}` : `Calendar: ${op}${target}...`
+      break
+    }
+    case 'anime_sync': {
+      desc = isDone ? 'Synced anime watchlist' : 'Syncing anime watchlist...'
+      break
+    }
+    case 'animelist': {
+      const op = args.operation || args.action || 'check'
+      const title = args.title ? ` "${String(args.title).slice(0, 35)}"` : ''
+      desc = isDone ? `Anime list (${op})${title}` : `Anime list (${op})${title}...`
+      break
+    }
+    case 'host_exec': {
+      const cmd = String(args.command || args.cmd || 'command').slice(0, 45)
+      desc = isDone ? `Ran \`${cmd}\`` : `Running \`${cmd}\`...`
+      break
+    }
+    case 'host_read_file': {
+      const file = args.file_path || args.path || 'file'
+      desc = isDone ? `Read \`${file}\`` : `Reading \`${file}\`...`
+      break
+    }
+    case 'host_write_file': {
+      const file = args.file_path || args.path || 'file'
+      desc = isDone ? `Wrote \`${file}\`` : `Writing \`${file}\`...`
+      break
+    }
+    case 'get_twitch_status': {
+      const user = args.username || args.channel || ''
+      desc = isDone
+        ? (user ? `Checked Twitch status for ${user}` : 'Checked Twitch stream status')
+        : (user ? `Checking Twitch status for ${user}...` : 'Checking Twitch stream status...')
+      break
+    }
+    case 'get_host_stats': {
+      desc = isDone ? 'Checked host system stats' : 'Checking host system stats...'
+      break
+    }
+    case 'send_gif': {
+      const q = args.query || args.search || 'GIF'
+      desc = isDone ? `Sent GIF for "${q}"` : `Finding GIF for "${q}"...`
+      break
+    }
+    case 'summarize_history': {
+      desc = isDone ? 'Summarized channel history' : 'Summarizing channel history...'
       break
     }
     case 'read_state': {
@@ -97,7 +194,9 @@ function formatActionDescription (name, args = {}, status = 'active') {
     }
     default: {
       const prettyName = toolName.replace(/_/g, ' ')
-      desc = isDone ? `Completed ${prettyName}` : `Executing ${prettyName}...`
+      const hint = args.query || args.url || args.title || args.key || args.operation || ''
+      const hintStr = hint ? ` (${String(hint).slice(0, 40)})` : ''
+      desc = isDone ? `Completed ${prettyName}${hintStr}` : `Executing ${prettyName}${hintStr}...`
       break
     }
   }

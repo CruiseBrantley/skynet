@@ -85,16 +85,22 @@ class AgentTurnManager {
     // System 1 Fast Semantic Evaluation (Model-Driven Decision Engine)
     if (this.system1Client && typeof this.system1Client.systemOne === 'function') {
       try {
-        const toolObservations = (channelHistory?.messages || [])
+        const toolObservationList = (channelHistory?.messages || [])
           .filter(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('[TOOL OBSERVATION'))
           .filter(m => !m.content.includes('Action "add_reaction"') && !m.content.includes('Action "remove_reaction"') && !m.content.includes('Action "send_message"'))
           .map(m => m.content)
+
+        // Give System 1 a balanced slice from each observation (up to 3500 chars total) so large JSON payloads don't hide later tool results
+        const perObsCap = toolObservationList.length > 0 ? Math.max(500, Math.floor(3500 / toolObservationList.length)) : 0
+        const toolObservations = toolObservationList
+          .map(obs => obs.slice(0, perObsCap))
           .join('\n\n')
+          .slice(0, 3500)
 
         let s1State = `[USER]:\n${userPrompt.slice(0, 400)}\n\n` +
           `[TOOLS EXECUTED]:\n${executedNames}\n\n`
         if (toolObservations) {
-          s1State += `[TOOL OBSERVATIONS]:\n${toolObservations.slice(0, 1500)}\n\n`
+          s1State += `[TOOL OBSERVATIONS]:\n${toolObservations}\n\n`
         }
         s1State += `[ASSISTANT]:\n${trimmed.slice(0, 600)}`
 
@@ -120,7 +126,7 @@ class AgentTurnManager {
             instructions: 'Is the assistant reply formatted as an unexecuted/simulated tool call, raw tool execution results, system logs, or simulated tool observations instead of a synthesized conversational answer to the user?',
             criteria: {
               true: 'The assistant reply outputs unexecuted/fake tool call syntax (e.g. [Tool: ...], JSON tool arguments, XML tool tags), raw tool execution logs, uncombined/unfiltered tool results, Tool/Status/Result blocks, or simulated system observations instead of speaking directly to the user.',
-              false: 'The assistant reply is a synthesized, natural-language conversational response written directly for the user.'
+              false: 'The assistant reply is a synthesized, natural-language or Markdown-formatted response (including headings, bullet points, bold numbers, or tables) written directly for the user.'
             }
           }
         }
@@ -975,8 +981,14 @@ class AgentTurnManager {
           continue
         }
 
-        // If retries exhausted or step limit reached, suppress raw/simulated tool output or empty content
-        if (pendingEval.isRawOrSimulated || (!finalReplyContent && !sharedState.visualActionExecuted && !isProactive)) {
+        // If retries exhausted or step limit reached, suppress raw/simulated tool output or empty content.
+        // Guard against false-positive suppression when real tools ran and the reply is clean Markdown/prose with no leaked tool/system syntax.
+        const hasLeakedToolOrLogSyntax = Boolean(
+          finalReplyContent &&
+          /\[\s*(?:Tool|Action|TOOL OBSERVATION|SYSTEM)\b|<<<|```json\s*\{\s*"(?:action|tool|name|success)"|^\s*(?:Tool|Status|Result):/im.test(finalReplyContent)
+        )
+        const shouldSuppressRaw = pendingEval.isRawOrSimulated && (executedTools.length === 0 || hasLeakedToolOrLogSyntax)
+        if (shouldSuppressRaw || (!finalReplyContent && !sharedState.visualActionExecuted && !isProactive)) {
           logger.warn(`AgentTurnManager: Step ${step + 1} produced unexecuted/simulated tool output or empty content after retries. Suppressing invalid final reply.`)
           finalReplyContent = 'I was unable to complete the requested actions to answer your question. Please try again or rephrase.'
         } else if (pendingEval.isPending && (finalReplyContent || '').length < 30) {
