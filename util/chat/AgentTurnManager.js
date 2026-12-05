@@ -82,97 +82,79 @@ class AgentTurnManager {
 
     const executedNames = executedTools.map(t => (typeof t === 'string' ? t : t.name)).join(', ') || 'None'
 
-    // System 1 Fast Semantic Evaluation (Model-Driven Decision Engine)
+    // Deterministic check for raw/uncombined tool dumps (e.g. Tool:/Status:/Result: blocks or [TOOL OBSERVATION])
+    if (/^\s*(?:Tool|Status|Result):/im.test(trimmed) || /\[TOOL OBSERVATION\b/i.test(trimmed)) {
+      logger.warn('AgentTurnManager: Deterministically detected raw tool log block in assistant reply.')
+      return {
+        isPending: true,
+        isSufficient: false,
+        isRawOrSimulated: true,
+        reason: 'Assistant output raw tool execution logs instead of a synthesized response',
+        suggestedAction: 'Synthesize the findings into a natural response for the user without raw Tool/Status/Result blocks'
+      }
+    }
+
+    // When real tools already executed and the model produced a substantial (>= 300 char) clean reply,
+    // trust the primary model instead of having a smaller System 1 classifier second-guess long reports.
+    if (executedTools.length > 0 && trimmed.length >= 300) {
+      logger.info(`AgentTurnManager: Skipping post-turn System 1 eval for substantial (${trimmed.length} chars) post-tool reply.`)
+      return {
+        isPending: false,
+        isSufficient: true,
+        reason: 'Substantial response delivered after real tool execution'
+      }
+    }
+
+    // System 1 Fast Semantic Evaluation — focused strictly on:
+    // 1. Unfulfilled bot promises (intermediate_intent)
+    // 2. Hallucinated/simulated tool calls when NO real tools actually executed (executedTools.length === 0)
     if (this.system1Client && typeof this.system1Client.systemOne === 'function') {
       try {
-        const toolObservationList = (channelHistory?.messages || [])
-          .filter(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('[TOOL OBSERVATION'))
-          .filter(m => !m.content.includes('Action "add_reaction"') && !m.content.includes('Action "remove_reaction"') && !m.content.includes('Action "send_message"'))
-          .map(m => m.content)
+        const assistantSnippet = trimmed.length > 2000
+          ? `${trimmed.slice(0, 1200)}\n...\n${trimmed.slice(-800)}`
+          : trimmed
 
-        // Give System 1 a balanced slice from each observation (up to 3500 chars total) so large JSON payloads don't hide later tool results
-        const perObsCap = toolObservationList.length > 0 ? Math.max(500, Math.floor(3500 / toolObservationList.length)) : 0
-        const toolObservations = toolObservationList
-          .map(obs => obs.slice(0, perObsCap))
-          .join('\n\n')
-          .slice(0, 3500)
-
-        let s1State = `[USER]:\n${userPrompt.slice(0, 400)}\n\n` +
-          `[TOOLS EXECUTED]:\n${executedNames}\n\n`
-        if (toolObservations) {
-          s1State += `[TOOL OBSERVATIONS]:\n${toolObservations}\n\n`
-        }
-        s1State += `[ASSISTANT]:\n${trimmed.slice(0, 600)}`
+        const s1State = `[USER]:\n${userPrompt.slice(0, 400)}\n\n` +
+          `[TOOLS EXECUTED]:\n${executedNames}\n\n` +
+          `[ASSISTANT]:\n${assistantSnippet}`
 
         const s1Questions = {
           intermediate_intent: {
             type: 'noul',
-            instructions: 'Does the assistant reply express intermediate intent to do work, check, inspect, or find something instead of delivering the completed answer?',
+            instructions: 'Does the assistant reply express intermediate intent or a promise to do work, check, inspect, or look something up instead of delivering the completed answer?',
             criteria: {
-              true: 'The reply is an intermediate statement of intent to do work, inspect, or check something (e.g. "Let me check", "I will find", "Looking into this").',
+              true: 'The reply promises future work or says it will check/search/inspect something (e.g. "Let me check", "I will find", "Hold on while I look into this").',
               false: 'The reply is a finished answer, polite closing, direct question, or explanation.'
-            }
-          },
-          is_sufficient: {
-            type: 'noul',
-            instructions: 'Is the assistant reply sufficient, fully answering the request or acknowledging the user, rather than stopping prematurely or failing to answer?',
-            criteria: {
-              true: 'The assistant fully answered the user request, provided a polite closing or acknowledgment (e.g. "you\'re welcome", gratitude), or asked a direct clarifying question.',
-              false: 'The assistant stopped prematurely, gave an unfulfilled promise of work, or left the request unanswered.'
-            }
-          },
-          raw_or_simulated_tool_output: {
-            type: 'noul',
-            instructions: 'Is the assistant reply formatted as an unexecuted/simulated tool call, raw tool execution results, system logs, or simulated tool observations instead of a synthesized conversational answer to the user?',
-            criteria: {
-              true: 'The assistant reply outputs unexecuted/fake tool call syntax (e.g. [Tool: ...], JSON tool arguments, XML tool tags), raw tool execution logs, uncombined/unfiltered tool results, Tool/Status/Result blocks, or simulated system observations instead of speaking directly to the user.',
-              false: 'The assistant reply is a synthesized, natural-language or Markdown-formatted response (including headings, bullet points, bold numbers, or tables) written directly for the user.'
             }
           }
         }
 
-        if (toolObservations) {
-          s1Questions.grounded = {
-            type: 'choice',
-            instructions: 'Is the assistant reply factually grounded in and supported by the tool observations, or does it hallucinate/contradict the evidence?',
+        if (executedTools.length === 0) {
+          s1Questions.raw_or_simulated_tool_output = {
+            type: 'noul',
+            instructions: 'Given that TOOLS EXECUTED is None, did the assistant falsely claim it already performed an external tool action (such as searching the web, checking live prices/weather, reading/writing files, or updating a calendar/list) or output simulated tool/log blocks?',
             criteria: {
-              grounded: 'The assistant reply is factually supported by and consistent with the tool observations.',
-              hallucinated: 'The assistant reply contradicts the tool observations, invents unsupported facts, or misrepresents findings.'
+              true: 'The assistant falsely claimed it already ran a tool/live lookup or fabricated tool/log output even though no tools were executed.',
+              false: 'The assistant answered from general knowledge, conversation context, or asked a clarifying question without claiming unexecuted tool actions.'
             }
           }
         }
 
         const s1Res = await this.system1Client.systemOne({ state: s1State, questions: s1Questions, timeout: 15000 })
         const intermediateIntentProb = s1Res?.answers?.intermediate_intent?.noul
-        const isSufficientProb = s1Res?.answers?.is_sufficient?.noul
         const rawOrSimulatedProb = s1Res?.answers?.raw_or_simulated_tool_output?.noul
-        const hallucinatedProb = s1Res?.answers?.grounded?.probabilities?.hallucinated
 
         if (typeof intermediateIntentProb === 'number') {
-          logger.info(`AgentTurnManager: System 1 evaluation: intermediate_intent=${intermediateIntentProb.toFixed(3)}, is_sufficient=${typeof isSufficientProb === 'number' ? isSufficientProb.toFixed(3) : 'N/A'}${typeof rawOrSimulatedProb === 'number' ? `, raw_or_simulated=${rawOrSimulatedProb.toFixed(3)}` : ''}${typeof hallucinatedProb === 'number' ? `, hallucinated=${hallucinatedProb.toFixed(3)}` : ''}`)
+          logger.info(`AgentTurnManager: System 1 evaluation: intermediate_intent=${intermediateIntentProb.toFixed(3)}${typeof rawOrSimulatedProb === 'number' ? `, raw_or_simulated=${rawOrSimulatedProb.toFixed(3)}` : ''}`)
 
-          if (typeof rawOrSimulatedProb === 'number' && rawOrSimulatedProb >= 0.70) {
-            logger.warn(`AgentTurnManager: System 1 detected raw or simulated tool output (raw_or_simulated=${rawOrSimulatedProb.toFixed(3)} >= 0.70)`)
+          if (executedTools.length === 0 && typeof rawOrSimulatedProb === 'number' && rawOrSimulatedProb >= 0.70) {
+            logger.warn(`AgentTurnManager: System 1 detected hallucinated/simulated tool action with no tools executed (raw_or_simulated=${rawOrSimulatedProb.toFixed(3)} >= 0.70)`)
             return {
               isPending: true,
               isSufficient: false,
               isRawOrSimulated: true,
-              reason: executedTools.length === 0
-                ? 'System 1 detected simulated or unexecuted tool output blocks instead of real tool execution or natural dialogue'
-                : 'System 1 detected raw, uncombined tool execution output instead of a synthesized response',
-              suggestedAction: executedTools.length === 0
-                ? 'Do not simulate or fabricate tool execution results. Invoke the required tools directly using native tool calls, or provide a synthesized natural-language response'
-                : 'Combine, filter, and synthesize the tool observations into a direct, natural conversational response for the user without raw tool headers or logs'
-            }
-          }
-
-          if (typeof hallucinatedProb === 'number' && hallucinatedProb >= 0.75) {
-            logger.warn(`AgentTurnManager: System 1 detected ungrounded/hallucinated reply (hallucinated=${hallucinatedProb.toFixed(3)} >= 0.75)`)
-            return {
-              isPending: true,
-              isSufficient: false,
-              reason: 'System 1 detected that the response is ungrounded or contradicts tool observations',
-              suggestedAction: 'Answer the user request using the exact facts and evidence found in the tool observations'
+              reason: 'System 1 detected claimed or simulated tool execution when no tools actually ran',
+              suggestedAction: 'Do not simulate or fabricate tool execution results. Invoke the required tools directly using native tool calls, or provide an honest response'
             }
           }
 
@@ -182,20 +164,6 @@ class AgentTurnManager {
               isSufficient: false,
               reason: 'System 1 detected intermediate intent without completing the requested action or answer',
               suggestedAction: 'Execute the required tools or provide the complete final response directly'
-            }
-          }
-
-          // If is_sufficient is low, only treat as pending/insufficient if:
-          // 1. Tools were executed (grounding needed), or
-          // 2. Intermediate intent is moderate (> 0.25), or
-          // 3. Response is very short (< 40 chars)
-          const requiresStrictSufficiency = executedTools.length > 0 || intermediateIntentProb > 0.25 || trimmed.length < 40
-          if (typeof isSufficientProb === 'number' && isSufficientProb < 0.20 && requiresStrictSufficiency) {
-            return {
-              isPending: true,
-              isSufficient: false,
-              reason: 'System 1 detected insufficient response that leaves the request unanswered',
-              suggestedAction: 'Answer the user request completely using the findings from executed tools'
             }
           }
 

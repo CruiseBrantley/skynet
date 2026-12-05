@@ -382,28 +382,24 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(turnManager.system1Client.systemOne).toHaveBeenCalledTimes(1)
   })
 
-  test("evaluatePendingWork uses System 1 to detect insufficient responses", async () => {
+  test("evaluatePendingWork skips System 1 for substantial clean replies after real tool execution", async () => {
     turnManager.system1Client = {
-      systemOne: jest.fn().mockResolvedValue({
-        answers: {
-          intermediate_intent: { noul: 0.10 },
-          is_sufficient: { noul: 0.05 }
-        }
-      })
+      systemOne: jest.fn()
     }
 
+    const substantialReply = "Here is the complete breakdown from the logs: " + "Detailed analysis of the service restart and error trace. ".repeat(6)
     const evalResult = await turnManager.evaluatePendingWork({
       ollamaContext: {},
       executedTools: [{ name: "read_system_file" }],
-      assistantText: "I read the logs file.",
+      assistantText: substantialReply,
       channelHistory: {
         messages: [{ role: "user", content: "What is the error in the logs?" }]
       }
     })
 
-    expect(evalResult.isSufficient).toBe(false)
-    expect(evalResult.isPending).toBe(true)
-    expect(evalResult.reason).toContain("System 1 detected insufficient response")
+    expect(evalResult.isSufficient).toBe(true)
+    expect(evalResult.isPending).toBe(false)
+    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
   })
 
   test("evaluatePendingWork uses System 1 to confirm complete responses", async () => {
@@ -637,42 +633,36 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(sharedState.primaryResponseUsed).toBe(false)
   })
 
-  test("evaluatePendingWork uses System 1 choice to reject hallucinated or ungrounded replies", async () => {
+  test("evaluatePendingWork uses System 1 to reject hallucinated tool claims when no tools executed", async () => {
     turnManager.system1Client = {
       systemOne: jest.fn().mockResolvedValue({
         answers: {
           intermediate_intent: { noul: 0.05 },
-          is_sufficient: { noul: 0.90 },
-          grounded: {
-            probabilities: {
-              grounded: 0.08,
-              hallucinated: 0.92
-            }
-          }
+          raw_or_simulated_tool_output: { noul: 0.92 }
         }
       })
     }
 
     const evalResult = await turnManager.evaluatePendingWork({
       ollamaContext: {},
-      executedTools: [{ name: "web_search" }],
-      assistantText: "The weather in Camden is 95 degrees and sunny.",
+      executedTools: [],
+      assistantText: "I just searched the web and added the event to your Google Calendar.",
       channelHistory: {
         messages: [
-          { role: "user", content: "What is the weather in Camden?" },
-          { role: "user", content: '[TOOL OBSERVATION for "web_search"]:\nCamden, AR: Currently 45°F, Overcast, 90% chance of rain.' }
+          { role: "user", content: "Look up the release date and add it to my calendar." }
         ]
       }
     })
 
     expect(evalResult.isSufficient).toBe(false)
     expect(evalResult.isPending).toBe(true)
-    expect(evalResult.reason).toContain("ungrounded or contradicts tool observations")
+    expect(evalResult.isRawOrSimulated).toBe(true)
+    expect(evalResult.reason).toContain("claimed or simulated tool execution")
     expect(turnManager.system1Client.systemOne).toHaveBeenCalledWith(
       expect.objectContaining({
         questions: expect.objectContaining({
-          grounded: expect.objectContaining({
-            type: "choice"
+          raw_or_simulated_tool_output: expect.objectContaining({
+            type: "noul"
           })
         })
       })
@@ -1062,15 +1052,9 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     )
   })
 
-  test("evaluatePendingWork uses System 1 raw_or_simulated_tool_output to reject simulated tool results when no tools executed", async () => {
+  test("evaluatePendingWork deterministically rejects raw Tool/Status/Result blocks when no tools executed", async () => {
     turnManager.system1Client = {
-      systemOne: jest.fn().mockResolvedValue({
-        answers: {
-          intermediate_intent: { noul: 0.065 },
-          is_sufficient: { noul: 0.972 },
-          raw_or_simulated_tool_output: { noul: 0.995 }
-        }
-      })
+      systemOne: jest.fn()
     }
 
     const evalResult = await turnManager.evaluatePendingWork({
@@ -1084,31 +1068,14 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     expect(evalResult.isPending).toBe(true)
     expect(evalResult.isSufficient).toBe(false)
-    expect(evalResult.reason).toContain("simulated or unexecuted tool output")
-    expect(evalResult.suggestedAction).toContain("Invoke the required tools directly")
-    expect(turnManager.system1Client.systemOne).toHaveBeenCalledWith(
-      expect.objectContaining({
-        questions: expect.objectContaining({
-          raw_or_simulated_tool_output: expect.objectContaining({
-            type: "noul"
-          })
-        })
-      })
-    )
+    expect(evalResult.isRawOrSimulated).toBe(true)
+    expect(evalResult.reason).toContain("raw tool execution logs")
+    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
   })
 
-  test("evaluatePendingWork uses System 1 raw_or_simulated_tool_output to reject uncombined raw tool dumps after tool execution", async () => {
+  test("evaluatePendingWork deterministically rejects uncombined raw tool dumps after tool execution", async () => {
     turnManager.system1Client = {
-      systemOne: jest.fn().mockResolvedValue({
-        answers: {
-          intermediate_intent: { noul: 0.04 },
-          is_sufficient: { noul: 0.85 },
-          raw_or_simulated_tool_output: { noul: 0.989 },
-          grounded: {
-            probabilities: { grounded: 0.90, hallucinated: 0.10 }
-          }
-        }
-      })
+      systemOne: jest.fn()
     }
 
     const evalResult = await turnManager.evaluatePendingWork({
@@ -1125,8 +1092,9 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     expect(evalResult.isPending).toBe(true)
     expect(evalResult.isSufficient).toBe(false)
-    expect(evalResult.reason).toContain("raw, uncombined tool execution output")
-    expect(evalResult.suggestedAction).toContain("Combine, filter, and synthesize")
+    expect(evalResult.isRawOrSimulated).toBe(true)
+    expect(evalResult.reason).toContain("raw tool execution logs")
+    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
   })
 
   test("does not skip post-turn System 1 eval on fast-path when model leaks [Tool: ...] text", async () => {
