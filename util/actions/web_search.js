@@ -148,7 +148,7 @@ async function searchViaGoogleGrounding (query) {
 
 module.exports = {
   name: 'web_search',
-  description: 'Searches the web and fetches page text/Wikipedia for news, patch notes, reviews, general research, or fallback when a direct API fails or does not exist. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first and fall back to web_search if needed.',
+  description: 'Searches the web and fetches static page text/Wikipedia for news, patch notes, reviews, general research, or finding URLs. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first. For JavaScript-rendered SPAs, store locators, dynamic menus, or pages requiring clicks/typing/geolocation, use browse_page instead.',
   schema: {
     query: 'The search query or target URL to investigate.'
   },

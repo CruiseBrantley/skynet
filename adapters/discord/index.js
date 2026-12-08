@@ -15,6 +15,7 @@ const { formatForEmbed } = require('../../util/discordFormatter')
 const { fetchAndFormatContext } = require('./contextHelper')
 const { stripBotPrefix } = require('../../util/chat/constants')
 const { markStatusMessage, clearStatusMessage } = require('../../util/inFlightChannels')
+const { isAwaitingReply } = require('../../util/actions/ask_user')
 const mentionResolver = require('../../util/MentionResolver')
 const botDelete = require('../../events/botDelete')
 const botUpdate = require('../../events/botUpdate')
@@ -218,6 +219,12 @@ class DiscordAdapter {
         if (this.processedMessages.size > 1000) {
           const first = this.processedMessages.values().next().value
           this.processedMessages.delete(first)
+        }
+
+        // 2b. Ignore chat replies being consumed by an active mid-turn ask_user prompt
+        if (message.content && message.content.trim().length > 0 && isAwaitingReply(message.channel?.id, message.author?.id, message.id)) {
+          logger.info(`DiscordAdapter: Skipping message ${message.id} from @${message.author.username} (consumed by active ask_user prompt)`)
+          return
         }
 
         const botId = this.client.user?.id

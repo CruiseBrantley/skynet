@@ -135,7 +135,7 @@ async function consumeOllamaStream (responseStream, onToken = null, watchdogOpti
   let watchdog = null
   if (watchdogOptions && watchdogOptions.enabled !== false && (watchdogOptions.ttftMs || watchdogOptions.inactivityMs)) {
     watchdog = createStreamWatchdog({
-      ttftMs: watchdogOptions.ttftMs || 30000,
+      ttftMs: watchdogOptions.ttftMs || 60000,
       inactivityMs: watchdogOptions.inactivityMs || 15000,
       onTimeout: (err) => {
         watchdogError = err
@@ -355,6 +355,29 @@ function convertToolsToGemini (tools) {
   return functionDeclarations.length > 0 ? [{ functionDeclarations }] : null
 }
 
+async function extractAxiosErrorDetail (err) {
+  if (!err) return 'Unknown error'
+  const data = err.response?.data
+  if (!data) return err.message || 'Unknown error'
+  if (typeof data === 'string') return `${err.message}: ${data.slice(0, 300)}`
+  if (typeof data?.on === 'function' || data?.[Symbol.asyncIterator]) {
+    try {
+      let body = ''
+      for await (const chunk of data) {
+        body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        if (body.length > 500) break
+      }
+      if (body.trim()) return `${err.message}: ${body.trim().slice(0, 300)}`
+    } catch (_) {}
+    return err.message || 'Unknown error'
+  }
+  if (data.error) {
+    const errText = typeof data.error === 'string' ? data.error : (data.error.message || JSON.stringify(data.error))
+    return `${err.message}: ${errText.slice(0, 300)}`
+  }
+  return err.message || 'Unknown error'
+}
+
 async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null, options = {}) {
   logger.info(`queryOllama: Entry [Level ${fallbackLevel}] for ${endpoint}`)
   // Handle backwards compatibility for boolean isBackup -> backup is now Gemini (Level 2)
@@ -362,7 +385,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
   if (fallbackLevel === false) fallbackLevel = 0
 
   const timeoutMs = 180000 // 180s base timeout for more reliable failover/thinking models
-  const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 30000
+  const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 60000
   const ollamaInactivityMs = parseInt(process.env.OLLAMA_INACTIVITY_MS, 10) || 15000
 
   // Level 1: Explicit Local Opt-in; Level 3: Emergency Tertiary Fallback (Local Mac Mini)
@@ -623,7 +646,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     const secondaryUrl = `http://${secondaryHost}:${secondaryPort}${endpoint}`
     const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL || 'qwen3.5:9b'
     const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 16384
-    const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 30000
+    const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 60000
     const ollamaInactivityMs = parseInt(process.env.OLLAMA_INACTIVITY_MS, 10) || 15000
     const timeoutMs = 180000
     const isStream = typeof onToken === 'function'
@@ -664,7 +687,10 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
           }
         )
       } else {
-        throw postErr
+        const detail = await extractAxiosErrorDetail(postErr)
+        const enriched = new Error(detail)
+        enriched.response = postErr.response
+        throw enriched
       }
     }
 
@@ -817,7 +843,10 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
           }
         )
       } else {
-        throw postErr
+        const detail = await extractAxiosErrorDetail(postErr)
+        const enriched = new Error(detail)
+        enriched.response = postErr.response
+        throw enriched
       }
     }
 

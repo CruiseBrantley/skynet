@@ -3,7 +3,7 @@ const logger = require('../../logger')
 
 module.exports = {
   name: 'http_request',
-  description: 'Executes an HTTP request to REST APIs, webhooks, or public JSON endpoints. PREFER this over web_search whenever a free, keyless public API provides cleaner structured data — e.g., weather/NWS alerts (https://wttr.in/<City,State>?format=j1, https://api.weather.gov, https://api.open-meteo.com), timezones (https://timeapi.io/api/time/current/zone?timeZone=...), currency/crypto (https://open.er-api.com/v6/latest/USD, https://api.coingecko.com/api/v3/simple/price), GitHub/npm (https://api.github.com, https://registry.npmjs.org), or Wikipedia/dictionary (https://en.wikipedia.org/api/rest_v1/page/summary/..., https://api.dictionaryapi.dev/api/v2/entries/en/...).',
+  description: 'Executes an HTTP request to REST APIs, webhooks, or public JSON endpoints. PREFER this over web_search whenever a free, keyless public API provides cleaner structured data — e.g., weather/NWS alerts (https://wttr.in/<City,State>?format=j1, https://api.weather.gov, https://api.open-meteo.com), timezones (https://timeapi.io/api/time/current/zone?timeZone=...), currency/crypto (https://open.er-api.com/v6/latest/USD, https://api.coingecko.com/api/v3/simple/price), GitHub/npm (https://api.github.com, https://registry.npmjs.org), or Wikipedia/dictionary (https://en.wikipedia.org/api/rest_v1/page/summary/..., https://api.dictionaryapi.dev/api/v2/entries/en/...). For general research/finding URLs use web_search; for JS-rendered pages, store locators, or interactive web apps use browse_page.',
   schema: {
     url: {
       type: 'string',

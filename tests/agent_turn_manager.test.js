@@ -100,7 +100,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(result.success).toBe(true)
     expect(result.replyContent).toBe("The capital of France is Paris.")
     expect(result.executedTools).toHaveLength(0)
-    expect(mockQuery).toHaveBeenCalledTimes(2)
+    expect(mockQuery).toHaveBeenCalledTimes(1)
   })
 
   test("executeTurn handles multi-step tool call execution and observation feedback", async () => {
@@ -140,7 +140,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(result.replyContent).toBe("The latest Diablo 4 patch is version 2.1.0.")
     expect(result.executedTools).toHaveLength(1)
     expect(result.executedTools[0].name).toBe("read_state")
-    expect(mockQuery).toHaveBeenCalledTimes(3)
+    expect(mockQuery).toHaveBeenCalledTimes(2)
   })
 
   test("executeTurn detects cycle on 3 consecutive identical tool calls and injects warning", async () => {
@@ -182,41 +182,22 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     expect(result.success).toBe(true)
     expect(result.replyContent).toBe("System metrics retrieved.")
-    expect(mockQuery).toHaveBeenCalledTimes(5)
+    expect(mockQuery).toHaveBeenCalledTimes(4)
   })
 
-  test("executeTurn detects intermediate commentary without tool call and prompts immediate action", async () => {
+  test("executeTurn unlocks all tools on demand via load_all_tools meta-tool", async () => {
     const mockQuery = jest.fn()
-      // Step 1: Tool call that returns error
+      // Step 1: Model calls load_all_tools to unlock admin/system tools
       .mockResolvedValueOnce({
-        message: { role: "assistant", content: "", tool_calls: [{ function: { name: "read_system_file", arguments: { file_path: "nonexistent.json" } } }] }
+        message: { role: "assistant", content: "", tool_calls: [{ function: { name: "load_all_tools", arguments: {} } }] }
       })
-      // Step 2: Intermediate commentary without tool call
-      .mockResolvedValueOnce({
-        message: { role: "assistant", content: "I found an issue with the file structure." }
-      })
-      // Step 2b: LLM Coordinator reflection evaluating whether work is pending
-      .mockResolvedValueOnce({
-        message: {
-          role: "assistant",
-          content: JSON.stringify({
-            has_pending_work: true,
-            reason: "Tool error occurred and assistant stated an issue without running repair tool",
-            suggested_action: "Execute repair tool"
-          })
-        }
-      })
-      // Step 3: Actual tool call execution after coordinator prompt
+      // Step 2: Model now sees full tool catalog and calls get_host_stats
       .mockResolvedValueOnce({
         message: { role: "assistant", content: "", tool_calls: [{ function: { name: "get_host_stats", arguments: {} } }] }
       })
-      // Step 4: Final answer
+      // Step 3: Final answer
       .mockResolvedValueOnce({
-        message: { role: "assistant", content: "Command completed successfully." }
-      })
-      // Step 4b: Coordinator evaluation confirming completion
-      .mockResolvedValueOnce({
-        message: { role: "assistant", content: JSON.stringify({ has_pending_work: false }) }
+        message: { role: "assistant", content: "Host stats look healthy." }
       })
 
     turnManager.queryOllamaWithContext = mockQuery
@@ -224,7 +205,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     const channelHistory = {
       messages: [
         { role: "system", content: "System prompt" },
-        { role: "user", content: "Run task" }
+        { role: "user", content: "Check host stats" }
       ]
     }
 
@@ -236,8 +217,42 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     })
 
     expect(result.success).toBe(true)
-    expect(result.replyContent).toBe("Command completed successfully.")
-    expect(mockQuery).toHaveBeenCalledTimes(6)
+    expect(result.replyContent).toBe("Host stats look healthy.")
+    expect(mockQuery).toHaveBeenCalledTimes(3)
+    // Step 1 had compact core tools + load_tools; Step 2 had expanded tools (backwards-compatible with load_all_tools call)
+    expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "load_tools")).toBe(true)
+    expect(mockQuery.mock.calls[1][1].tools.length).toBeGreaterThan(mockQuery.mock.calls[0][1].tools.length)
+  })
+
+  test("executeTurn unlocks only requested category via load_tools", async () => {
+    const mockQuery = jest.fn()
+      // Step 1: Request only scheduling category
+      .mockResolvedValueOnce({
+        message: { role: "assistant", content: "", tool_calls: [{ function: { name: "load_tools", arguments: { category: "scheduling" } } }] }
+      })
+      // Step 2: Final answer
+      .mockResolvedValueOnce({
+        message: { role: "assistant", content: "Scheduling tools ready." }
+      })
+
+    turnManager.queryOllamaWithContext = mockQuery
+
+    const result = await turnManager.executeTurn({
+      interaction: mockInteraction,
+      database: mockDatabase,
+      channelHistory: {
+        messages: [
+          { role: "system", content: "System prompt" },
+          { role: "user", content: "Schedule a reminder" }
+        ]
+      },
+      ollamaContext: {}
+    })
+
+    expect(result.success).toBe(true)
+    const step2ToolNames = mockQuery.mock.calls[1][1].tools.map(t => t.function.name)
+    expect(step2ToolNames).toContain("schedule_task")
+    expect(step2ToolNames).not.toContain("host_exec")
   })
 
   test("hasPendingWork detects incomplete action task when only read tools executed", () => {
@@ -790,13 +805,10 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(result.success).toBe(true)
     expect(result.replyContent).toBe("Hello! How can I help you today?")
     expect(mockQuery).toHaveBeenCalledTimes(1)
-    expect(mockQuery).toHaveBeenNthCalledWith(
-      1,
-      expect.anything(),
-      expect.objectContaining({ tools: [] }),
-      expect.anything(),
-      streamToken
-    )
+    // Always-on compact core tools on Step 0 (never stripped to []), streaming enabled, 0 pre/post System 1 calls
+    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
+    expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "web_search")).toBe(true)
+    expect(mockQuery.mock.calls[0][3]).toBe(streamToken)
   })
 
   test("evaluatePendingWork does not fall through to 27B LLM coordinator when System 1 returns mid-range non-pending probabilities", async () => {
@@ -975,7 +987,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
       ]
     }
     const ollamaContext = {
-      isCodeTask: false,
+      isCodeTask: true,
       systemPrompt: "Base system prompt",
       commandsContext: "Available Commands & Actions:\n- dice: Roll dice"
     }
@@ -990,12 +1002,6 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(result.success).toBe(true)
     expect(ollamaContext.isCodeTask).toBe(true)
     expect(ollamaContext.systemPrompt).toContain("[SYSTEM DIRECTIVE: CODE & ERROR REMEDIATION SYNTHESIS]")
-    expect(turnManager.system1Client.systemOne).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        state: expect.stringContaining("[RECENT CONVERSATION]:")
-      })
-    )
     expect(mockQuery).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -1007,15 +1013,9 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     )
   })
 
-  test("executeTurn 3-way System 1 routing clears commandsContext on fast-path chat (chat >= 0.85)", async () => {
+  test("executeTurn passes compact core tools on step 0 without pre-turn System 1 latency", async () => {
     turnManager.system1Client = {
-      systemOne: jest.fn().mockResolvedValueOnce({
-        answers: {
-          route: {
-            probabilities: { chat: 0.96, tools: 0.03, code_or_repair: 0.01 }
-          }
-        }
-      })
+      systemOne: jest.fn()
     }
 
     const mockQuery = jest.fn().mockImplementationOnce(async (_msgs, _ctx, _botName, streamCb) => {
@@ -1042,14 +1042,10 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     expect(result.success).toBe(true)
     expect(ollamaContext.isCodeTask).toBe(false)
-    // 1 System 1 call: pre-turn routing only (clean pure-conversation fast-path skips redundant post-turn eval)
-    expect(turnManager.system1Client.systemOne).toHaveBeenCalledTimes(1)
-    expect(mockQuery).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ commandsContext: "", tools: [] }),
-      expect.any(String),
-      expect.any(Function)
-    )
+    // Zero System 1 calls on a clean conversational turn
+    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
+    expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "web_search")).toBe(true)
+    expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "http_request")).toBe(true)
   })
 
   test("evaluatePendingWork deterministically rejects raw Tool/Status/Result blocks when no tools executed", async () => {
@@ -1097,7 +1093,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
   })
 
-  test("does not skip post-turn System 1 eval on fast-path when model leaks [Tool: ...] text", async () => {
+  test("deterministically catches leaked [Tool: ...] text and retries cleanly", async () => {
     const mockQuery = jest.fn()
       .mockResolvedValueOnce({
         message: {
@@ -1117,26 +1113,6 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     tm.system1Client = {
       systemOne: jest.fn()
-        // Pre-turn routing -> fast-path chat
-        .mockResolvedValueOnce({
-          answers: { route: { probabilities: { chat: 0.91, tools: 0.08, code_or_repair: 0.01 } } }
-        })
-        // Post-turn eval -> catches simulated tool output
-        .mockResolvedValueOnce({
-          answers: {
-            intermediate_intent: { noul: 0.85 },
-            is_sufficient: { noul: 0.15 },
-            raw_or_simulated_tool_output: { noul: 0.95 }
-          }
-        })
-        // Second turn post-turn eval -> clean
-        .mockResolvedValueOnce({
-          answers: {
-            intermediate_intent: { noul: 0.05 },
-            is_sufficient: { noul: 0.95 },
-            raw_or_simulated_tool_output: { noul: 0.02 }
-          }
-        })
     }
 
     const res = await tm.executeTurn({
@@ -1152,36 +1128,7 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(mockQuery).toHaveBeenCalledTimes(2)
     expect(res.replyContent).not.toContain("[Tool: web_search]")
     expect(res.replyContent).toContain("Coca-Cola")
-  })
-
-  test("skips post-turn System 1 eval on clean pure-conversation fast-path replies", async () => {
-    const mockQuery = jest.fn().mockResolvedValueOnce({
-      message: { content: "All good here, ready whenever you are." }
-    })
-
-    const tm = new AgentTurnManager({
-      botName: "Skynet",
-      queryOllamaWithContext: mockQuery
-    })
-
-    const systemOneMock = jest.fn().mockResolvedValueOnce({
-      answers: { route: { probabilities: { chat: 0.96, tools: 0.03, code_or_repair: 0.01 } } }
-    })
-    tm.system1Client = { systemOne: systemOneMock }
-
-    const res = await tm.executeTurn({
-      interaction: { ...mockInteraction, streamToken: jest.fn() },
-      database: mockDatabase,
-      channelHistory: {
-        messages: [{ role: "user", content: "hey how is it going" }]
-      },
-      ollamaContext: { tools: [{ type: "function", function: { name: "web_search" } }] }
-    })
-
-    expect(res.success).toBe(true)
-    expect(res.replyContent).toBe("All good here, ready whenever you are.")
-    // Only pre-turn routing called System 1; post-turn evaluation was skipped
-    expect(systemOneMock).toHaveBeenCalledTimes(1)
+    expect(tm.system1Client.systemOne).not.toHaveBeenCalled()
   })
 })
 

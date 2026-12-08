@@ -82,8 +82,8 @@ class AgentTurnManager {
 
     const executedNames = executedTools.map(t => (typeof t === 'string' ? t : t.name)).join(', ') || 'None'
 
-    // Deterministic check for raw/uncombined tool dumps (e.g. Tool:/Status:/Result: blocks or [TOOL OBSERVATION])
-    if (/^\s*(?:Tool|Status|Result):/im.test(trimmed) || /\[TOOL OBSERVATION\b/i.test(trimmed)) {
+    // Deterministic check for raw/uncombined tool dumps or leaked [Tool: ...] syntax
+    if (/^\s*(?:Tool|Status|Result):/im.test(trimmed) || /\[(?:TOOL OBSERVATION|Tool|Action)\b/i.test(trimmed)) {
       logger.warn('AgentTurnManager: Deterministically detected raw tool log block in assistant reply.')
       return {
         isPending: true,
@@ -782,55 +782,61 @@ class AgentTurnManager {
       .map(m => m.content)
       .pop() || ''
 
-    // Phase 4: Unified 3-Way System 1 Pre-Turn Routing (chat vs tools vs code_or_repair)
-    let isFastChat = false
-    let isCodeRoute = Boolean(ollamaContext?.isCodeTask)
-    if (!isProactive && availableToolsSchema.length > 0 && userPrompt && this.system1Client && typeof this.system1Client.systemOne === 'function') {
-      try {
-        const recentNonSystem = (channelHistory?.messages || [])
-          .filter(m => m.role !== 'system' && typeof m.content === 'string')
-          .slice(-3)
-        const routeState = recentNonSystem.length > 1
-          ? `[RECENT CONVERSATION]:\n${recentNonSystem.slice(0, -1).map(m => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 250)}`).join('\n')}\n\n[USER REQUEST]:\n${userPrompt.slice(0, 500)}`
-          : `[USER REQUEST]:\n${userPrompt.slice(0, 500)}`
-
-        const routeQuestions = {
-          route: {
-            type: 'choice',
-            instructions: 'Classify how the assistant should handle the user request based on the recent conversation:',
-            criteria: {
-              chat: 'General conversation, greeting, chit-chat, opinion, personal venting, banter, or direct knowledge answerable without tool execution.',
-              tools: 'Requires looking up real-time info, web search, reading system state/logs, Discord actions, or executing existing tools.',
-              code_or_repair: 'Explicitly asks the bot to write code, create or modify a Discord slash command or internal action, or patch/fix broken bot code.'
+    // Always-on compact core toolset for Step 0 (KV-cache friendly, eliminates pre-turn chat/tools misrouting).
+    // Less common admin/workflow/host/code tools are unlocked on demand by category via `load_tools`.
+    const CORE_TOOL_NAMES = new Set([
+      'web_search', 'http_request', 'browse_page', 'recall', 'remember', 'forget', 'ask_user',
+      'music', 'google_calendar', 'fetch_messages', 'send_gif',
+      'add_reaction', 'send_poll', 'get_twitch_status', 'animelist', 'speak'
+    ])
+    const TOOL_CATEGORIES = {
+      code: new Set([
+        'host_exec', 'host_read_file', 'host_write_file', 'read_system_file',
+        'create_slash_command', 'inspect_slash_command', 'list_slash_commands',
+        'deploy_slash_commands', 'manage_command'
+      ]),
+      scheduling: new Set([
+        'schedule_task', 'list_tasks', 'update_task', 'cancel_task',
+        'manage_workflows', 'manage_triggers'
+      ]),
+      discord: new Set([
+        'send_message', 'send_embed', 'send_file', 'send_thread',
+        'edit_message', 'delete_message', 'pin_message', 'unpin_message',
+        'remove_reaction', 'get_reactions', 'summarize_history', 'update_avatar'
+      ]),
+      admin: new Set([
+        'get_host_stats', 'get_command_logs', 'get_command_stats', 'audit_memories',
+        'read_state', 'write_state', 'restart_bot', 'manage_steam_apps',
+        'anime_sync', 'fetch_feed'
+      ])
+    }
+    const isCodeRoute = Boolean(ollamaContext?.isCodeTask)
+    const coreTools = availableToolsSchema.filter(t => CORE_TOOL_NAMES.has(t?.function?.name))
+    const hasExtraTools = availableToolsSchema.length > coreTools.length && coreTools.length > 0
+    const LOAD_TOOLS_SCHEMA = {
+      type: 'function',
+      function: {
+        name: 'load_tools',
+        description: 'Unlocks additional specialized tools for this turn by category to keep context fast. Categories: "code" (host_exec, files, slash commands), "scheduling" (tasks, workflows, triggers), "discord" (embeds, files, moderation, threads), "admin" (stats, logs, Steam servers, anime_sync, feeds), or "all".',
+        parameters: {
+          type: 'object',
+          properties: {
+            category: {
+              type: 'string',
+              description: 'Tool category to unlock: "code", "scheduling", "discord", "admin", or "all" (default: "all").'
             }
           }
         }
-        const routeRes = await this.system1Client.systemOne({ state: routeState, questions: routeQuestions, timeout: 15000 })
-        const probs = routeRes?.answers?.route?.probabilities || routeRes?.answers?.route || {}
-        const chatProb = probs.chat
-        const toolsProb = probs.tools
-        const codeProb = probs.code_or_repair ?? 0
-
-        if (typeof chatProb === 'number') {
-          logger.info(`AgentTurnManager: Pre-turn route evaluation: chat=${chatProb.toFixed(3)}, tools=${typeof toolsProb === 'number' ? toolsProb.toFixed(3) : 'N/A'}, code_or_repair=${codeProb.toFixed(3)}`)
-          if (codeProb >= 0.60) {
-            isCodeRoute = true
-            logger.info('AgentTurnManager: System 1 classified turn as code_or_repair. Enabling code synthesis context.')
-          } else if (chatProb >= 0.70 && codeProb < 0.10 && (typeof toolsProb !== 'number' || toolsProb < 0.30)) {
-            isFastChat = true
-            logger.info('AgentTurnManager: Fast-path activated (pure conversation). Skipping tool schema on step 0.')
-          }
-        }
-      } catch (routeErr) {
-        logger.warn(`AgentTurnManager: Fast-path routing check bypassed: ${routeErr.message}`)
       }
     }
 
-    // If classified as code_or_repair (or explicitly passed isCodeTask), enrich systemPrompt with code directive and command source
+    // If explicitly marked as isCodeTask, enrich systemPrompt with code directive and command source
     const baseOllamaContext = isCodeRoute
       ? this._enrichCodeTaskContext(ollamaContext, channelHistory, userPrompt)
       : ollamaContext
 
+    let toolsExpanded = isCodeRoute || !hasExtraTools
+    const unlockedToolNames = new Set(CORE_TOOL_NAMES)
     let forceNoToolsNextStep = false
     let duplicateSkipCount = 0
 
@@ -843,21 +849,24 @@ class AgentTurnManager {
         interaction.streamToken.reset()
       }
 
-      // Step 0 on fast-path (or after a duplicate-tool cycle break): omit tool schema to force clean text response
-      const isStep0FastChat = step === 0 && isFastChat
-      const stepTools = (isStep0FastChat || forceNoToolsNextStep) ? [] : availableToolsSchema
+      const stepTools = forceNoToolsNextStep
+        ? []
+        : (toolsExpanded
+            ? availableToolsSchema
+            : [
+                ...availableToolsSchema.filter(t => unlockedToolNames.has(t?.function?.name)),
+                LOAD_TOOLS_SCHEMA
+              ])
       forceNoToolsNextStep = false
 
-      // Stream Isolation: Suppress streaming during tool planning turns, but stream directly on fast-path
       const queryFn = this.queryOllamaWithContext || require('../ollama').queryOllamaWithContext
       const turnContext = {
         ...baseOllamaContext,
         tools: stepTools,
-        ...(isStep0FastChat ? { commandsContext: '' } : {}),
         ...(isProactive ? { num_predict: 80, think: false, isCodeTask: false, commandsContext: '' } : {})
       }
 
-      const onToken = (step === 0 && isFastChat && typeof interaction.streamToken === 'function')
+      const onToken = (step === 0 && !isProactive && typeof interaction.streamToken === 'function')
         ? interaction.streamToken
         : null
 
@@ -914,10 +923,11 @@ class AgentTurnManager {
         let pendingEval = { isPending: false }
         const looksLikeLeakedToolSyntax = Boolean(
           finalReplyContent &&
-          /\[\s*(?:Tool|Action|TOOL OBSERVATION|SYSTEM)\b|<<<|```json\s*\{\s*"(?:action|tool|name)"/i.test(finalReplyContent)
+          /\[\s*(?:Tool|Action|TOOL OBSERVATION|SYSTEM)\b|<<<|<tool_call\b|```json\s*\{\s*"(?:action|tool|name|success)"|^\s*(?:Tool|Status|Result):/im.test(finalReplyContent)
         )
-        const skipPostTurnEval = isProactive || (step === 0 && isFastChat && Boolean(finalReplyContent) && !looksLikeLeakedToolSyntax)
-        if (!skipPostTurnEval) {
+        // Trust the primary model (qwen4:35b-a3b) when it has tools in hand and produces a clean answer.
+        // Only run deterministic/System-1 rejection when raw/leaked tool syntax appears or reply is empty.
+        if (!isProactive && (looksLikeLeakedToolSyntax || (!finalReplyContent && !sharedState.visualActionExecuted))) {
           pendingEval = await this.evaluatePendingWork({
             ollamaContext,
             executedTools,
@@ -925,8 +935,6 @@ class AgentTurnManager {
             channelHistory,
             visualActionExecuted: sharedState.visualActionExecuted
           })
-        } else if (step === 0 && isFastChat && finalReplyContent) {
-          logger.info('AgentTurnManager: Skipping post-turn System 1 evaluation on clean pure-conversation fast-path.')
         }
 
         if (pendingEval.isPending && pendingPromptCount < 2 && step < maxSteps - 1) {
@@ -1002,11 +1010,14 @@ class AgentTurnManager {
         'get_reactions', 'read_state', 'read_system_file', 'list_tasks',
         'list_slash_commands', 'inspect_slash_command'
       ])
-      const canRunParallel = toolCalls.length > 1 && toolCalls.every(tc =>
-        PARALLEL_SAFE_TOOLS.has(tc.name) &&
-        !SENSITIVE_ACTIONS.has(tc.name) &&
-        !highImpactActions.has(tc.name)
-      )
+      const isParallelSafeCall = (tc) => {
+        if (SENSITIVE_ACTIONS.has(tc.name) || highImpactActions.has(tc.name)) return false
+        if (PARALLEL_SAFE_TOOLS.has(tc.name)) return true
+        // Stateless browse_page calls (no session_id / keep_open) can safely run in parallel
+        if (tc.name === 'browse_page' && !tc.arguments?.session_id && !tc.arguments?.keep_open) return true
+        return false
+      }
+      const canRunParallel = toolCalls.length > 1 && toolCalls.every(isParallelSafeCall)
 
       if (canRunParallel) {
         const toRun = []
@@ -1042,8 +1053,15 @@ class AgentTurnManager {
           }
 
           logger.info(`AgentTurnManager: Executing ${toRun.length} read-only tool calls in parallel: ${toRun.map(t => t.name).join(', ')}`)
-          const parallelResults = await Promise.all(
-            toRun.map(async (toolCall) => {
+          // Cap concurrency at 3 when browser tabs are involved to protect RAM/CPU
+          const hasBrowserCalls = toRun.some(tc => tc.name === 'browse_page')
+          const maxConcurrency = hasBrowserCalls ? 3 : toRun.length
+          const parallelResults = new Array(toRun.length)
+          let nextIdx = 0
+          const worker = async () => {
+            while (nextIdx < toRun.length) {
+              const i = nextIdx++
+              const toolCall = toRun[i]
               const executionResult = await this.executeToolCall({
                 name: toolCall.name,
                 args: toolCall.arguments,
@@ -1051,9 +1069,10 @@ class AgentTurnManager {
                 database,
                 sharedState
               })
-              return { toolCall, executionResult }
-            })
-          )
+              parallelResults[i] = { toolCall, executionResult }
+            }
+          }
+          await Promise.all(Array.from({ length: Math.min(maxConcurrency, toRun.length) }, () => worker()))
 
           for (const { toolCall, executionResult } of parallelResults) {
             executedTools.push({
@@ -1078,6 +1097,39 @@ class AgentTurnManager {
       }
 
       for (const toolCall of toolCalls) {
+        if (toolCall.name === 'load_tools' || toolCall.name === 'load_all_tools') {
+          const requestedCategory = String(toolCall.arguments?.category || 'all').toLowerCase().trim()
+          const catSet = TOOL_CATEGORIES[requestedCategory]
+          const newlyUnlocked = []
+          if (catSet) {
+            for (const t of availableToolsSchema) {
+              const tName = t?.function?.name
+              if (tName && catSet.has(tName) && !unlockedToolNames.has(tName)) {
+                unlockedToolNames.add(tName)
+                newlyUnlocked.push(tName)
+              }
+            }
+            if (unlockedToolNames.size >= availableToolsSchema.length) {
+              toolsExpanded = true
+            }
+          } else {
+            toolsExpanded = true
+            for (const t of availableToolsSchema) {
+              const tName = t?.function?.name
+              if (tName && !unlockedToolNames.has(tName)) {
+                unlockedToolNames.add(tName)
+                newlyUnlocked.push(tName)
+              }
+            }
+          }
+          logger.info(`AgentTurnManager: Unlocked tool category "${catSet ? requestedCategory : 'all'}" (+${newlyUnlocked.length} tools).`)
+          channelHistory.messages.push({
+            role: 'user',
+            content: `[TOOL OBSERVATION for "${toolCall.name}"]: Unlocked ${newlyUnlocked.length} additional tool(s)${catSet ? ` in category "${requestedCategory}"` : ''}: ${newlyUnlocked.join(', ') || 'none (already unlocked)'}. Call whichever tool you need now.`
+          })
+          continue
+        }
+
         const toolSig = `${toolCall.name}:${JSON.stringify(toolCall.arguments)}`
 
         // Check strict duplicate execution within same turn

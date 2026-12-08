@@ -42,11 +42,21 @@ function formatActionDescription (name, args = {}, status = 'active') {
       desc = isDone ? `Searched web for "${q}"` : `Searching web for "${q}"...`
       break
     }
+    case 'ask_user': {
+      const q = (args.question || 'clarification').toString().slice(0, 50)
+      desc = isDone ? `Asked "${q}"` : `Waiting for your answer: "${q}"...`
+      break
+    }
     case 'http_request': {
       const target = formatUrlLabel(args.url || args.uri)
       const method = (args.method || 'GET').toUpperCase()
       const prefix = method === 'GET' ? '' : `${method} `
       desc = isDone ? `Queried ${prefix}\`${target}\`` : `Querying ${prefix}\`${target}\`...`
+      break
+    }
+    case 'browse_page': {
+      const target = args.url ? formatUrlLabel(args.url) : 'active browser tab'
+      desc = isDone ? `Browsed \`${target}\`` : `Browsing \`${target}\`...`
       break
     }
     case 'fetch_web_content':
