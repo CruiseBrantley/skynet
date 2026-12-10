@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "context7": {
+      "enabled": true,
+      "description": "Live version-specific official library & framework documentation and code examples",
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    },
+    "sequential-thinking": {
+      "enabled": true,
+      "description": "Structured multi-step reasoning and branching scratchpad for complex debugging, math, or architecture",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"]
+    }
+  }
+}

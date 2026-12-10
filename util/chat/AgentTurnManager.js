@@ -494,6 +494,13 @@ class AgentTurnManager {
    */
   async executeToolCall ({ name, args, interaction, database, sharedState }) {
     let rawCmdName = name.toLowerCase()
+
+    // MCP external server tool dispatch (mcp__<server>__<tool>)
+    const McpClientManager = require('../McpClientManager')
+    if (McpClientManager.isMcpToolName(name)) {
+      return await McpClientManager.executeTool(name, args)
+    }
+
     let isAction = ActionExecutor.hasAction
       ? ActionExecutor.hasAction(rawCmdName)
       : Boolean(ActionExecutor._actions?.[rawCmdName] || (typeof ActionExecutor.listActions === 'function' && ActionExecutor.listActions().some(a => a.name === rawCmdName)) || typeof ActionExecutor.executeAction === 'function')
@@ -791,13 +798,13 @@ class AgentTurnManager {
     ])
     const TOOL_CATEGORIES = {
       code: new Set([
-        'host_exec', 'host_read_file', 'host_write_file', 'read_system_file',
+        'inspect_codebase', 'host_edit_file', 'run_code', 'manage_mcp', 'host_exec', 'host_read_file', 'host_write_file', 'read_system_file',
         'create_slash_command', 'inspect_slash_command', 'list_slash_commands',
         'deploy_slash_commands', 'manage_command'
       ]),
       scheduling: new Set([
         'schedule_task', 'list_tasks', 'update_task', 'cancel_task',
-        'manage_workflows', 'manage_triggers'
+        'manage_workflows', 'manage_triggers', 'run_background_task'
       ]),
       discord: new Set([
         'send_message', 'send_embed', 'send_file', 'send_thread',
@@ -807,23 +814,31 @@ class AgentTurnManager {
       admin: new Set([
         'get_host_stats', 'get_command_logs', 'get_command_stats', 'audit_memories',
         'read_state', 'write_state', 'restart_bot', 'manage_steam_apps',
-        'anime_sync', 'fetch_feed'
+        'anime_sync', 'fetch_feed', 'manage_mcp'
       ])
     }
     const isCodeRoute = Boolean(ollamaContext?.isCodeTask)
     const coreTools = availableToolsSchema.filter(t => CORE_TOOL_NAMES.has(t?.function?.name))
     const hasExtraTools = availableToolsSchema.length > coreTools.length && coreTools.length > 0
+    const McpClientManager = require('../McpClientManager')
+    const mcpSummaryList = typeof McpClientManager.getEnabledServerSummaries === 'function'
+      ? McpClientManager.getEnabledServerSummaries()
+      : []
+    const mcpCategoryHint = mcpSummaryList.length > 0
+      ? `"mcp" (external MCP servers: ${mcpSummaryList.join('; ')})`
+      : '"mcp" (external MCP server tools from config/mcp_servers.json)'
+
     const LOAD_TOOLS_SCHEMA = {
       type: 'function',
       function: {
         name: 'load_tools',
-        description: 'Unlocks additional specialized tools for this turn by category to keep context fast. Categories: "code" (host_exec, files, slash commands), "scheduling" (tasks, workflows, triggers), "discord" (embeds, files, moderation, threads), "admin" (stats, logs, Steam servers, anime_sync, feeds), or "all".',
+        description: `Unlocks additional specialized tools for this turn by category to keep context fast. Categories: "code" (inspect_codebase, host_edit_file, run_code, manage_mcp, host_exec, files, slash commands), "scheduling" (schedule_task, run_background_task, workflows, triggers), "discord" (embeds, files, moderation, threads), "admin" (stats, logs, Steam servers, anime_sync, feeds, manage_mcp), ${mcpCategoryHint}, or "all".`,
         parameters: {
           type: 'object',
           properties: {
             category: {
               type: 'string',
-              description: 'Tool category to unlock: "code", "scheduling", "discord", "admin", or "all" (default: "all").'
+              description: 'Tool category to unlock: "code", "scheduling", "discord", "admin", "mcp", or "all" (default: "all").'
             }
           }
         }
@@ -837,6 +852,7 @@ class AgentTurnManager {
 
     let toolsExpanded = isCodeRoute || !hasExtraTools
     const unlockedToolNames = new Set(CORE_TOOL_NAMES)
+    const dynamicMcpTools = []
     let forceNoToolsNextStep = false
     let duplicateSkipCount = 0
 
@@ -852,9 +868,10 @@ class AgentTurnManager {
       const stepTools = forceNoToolsNextStep
         ? []
         : (toolsExpanded
-            ? availableToolsSchema
+            ? [...availableToolsSchema, ...dynamicMcpTools]
             : [
                 ...availableToolsSchema.filter(t => unlockedToolNames.has(t?.function?.name)),
+                ...dynamicMcpTools,
                 LOAD_TOOLS_SCHEMA
               ])
       forceNoToolsNextStep = false
@@ -1007,7 +1024,7 @@ class AgentTurnManager {
       const PARALLEL_SAFE_TOOLS = new Set([
         'web_search', 'http_request', 'recall', 'fetch_messages', 'fetch_feed',
         'get_twitch_status', 'get_host_stats', 'get_command_logs', 'get_command_stats',
-        'get_reactions', 'read_state', 'read_system_file', 'list_tasks',
+        'get_reactions', 'read_state', 'read_system_file', 'inspect_codebase', 'list_tasks',
         'list_slash_commands', 'inspect_slash_command'
       ])
       const isParallelSafeCall = (tc) => {
@@ -1021,29 +1038,44 @@ class AgentTurnManager {
 
       if (canRunParallel) {
         const toRun = []
+        let batchDuplicateCount = 0
         for (const toolCall of toolCalls) {
           const toolSig = `${toolCall.name}:${JSON.stringify(toolCall.arguments)}`
           if (executedSignatures.has(toolSig)) {
-            duplicateSkipCount++
-            if (duplicateSkipCount >= 2) {
-              logger.warn(`AgentTurnManager: Cycle detected for duplicate tool "${toolCall.name}" (${duplicateSkipCount} skips). Disabling tools on next step to force final answer.`)
-              forceNoToolsNextStep = true
-              channelHistory.messages.push({
-                role: 'user',
-                content: `[SYSTEM: Loop cycle detected: Tool "${toolCall.name}" was already executed earlier in this turn with identical arguments and its output is already in the conversation above. Do NOT call any more tools. Formulate your final response to the user now.]`
-              })
-            } else {
-              logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
-              channelHistory.messages.push({
-                role: 'user',
-                content: `[TOOL OBSERVATION for "${toolCall.name}"]: Skipped duplicate execution — identical action already executed in this turn. Use the previous result above and either call a different tool or write your final response now.`
-              })
-            }
+            batchDuplicateCount++
+            logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
             continue
           }
           executedSignatures.add(toolSig)
           tracker.startAction(toolCall.name, toolCall.arguments)
           toRun.push(toolCall)
+        }
+
+        if (batchDuplicateCount > 0) {
+          if (toRun.length === 0) {
+            duplicateSkipCount++
+            if (duplicateSkipCount >= 2) {
+              logger.warn(`AgentTurnManager: Cycle detected for duplicate tool batch (${duplicateSkipCount} consecutive skips). Disabling tools on next step to force final answer.`)
+              forceNoToolsNextStep = true
+              channelHistory.messages.push({
+                role: 'user',
+                content: '[SYSTEM: Tool calls are now disabled for this final step because identical tool calls were repeated. Do NOT say "Let me try..." or promise further searches/actions. Deliver your best, most complete final answer to the user RIGHT NOW using the information gathered above and your own knowledge.]'
+              })
+            } else {
+              channelHistory.messages.push({
+                role: 'user',
+                content: '[TOOL OBSERVATION]: Skipped duplicate execution — identical action(s) already executed in this turn. Either try a DIFFERENT query/tool or write your final response now.'
+              })
+            }
+          } else {
+            duplicateSkipCount = 0
+            channelHistory.messages.push({
+              role: 'user',
+              content: `[TOOL OBSERVATION]: Skipped ${batchDuplicateCount} duplicate tool call(s) that already ran earlier in this turn; executed ${toRun.length} new call(s) below.`
+            })
+          }
+        } else if (toRun.length > 0) {
+          duplicateSkipCount = 0
         }
 
         if (toRun.length > 0) {
@@ -1081,10 +1113,18 @@ class AgentTurnManager {
               success: executionResult.success
             })
             tracker.finishAction(toolCall.name, executionResult.success)
-            const sanitizedOutput = AgentTurnManager.sanitizeObservation(executionResult.output)
+            let rawObs = executionResult.output
+            let visionImages = null
+            if (rawObs && typeof rawObs === 'object' && Array.isArray(rawObs._vision_images)) {
+              visionImages = rawObs._vision_images
+              const { _vision_images: _omit, ...rest } = rawObs
+              rawObs = rest
+            }
+            const sanitizedOutput = AgentTurnManager.sanitizeObservation(rawObs)
             channelHistory.messages.push({
               role: 'user',
-              content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`
+              content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`,
+              ...(visionImages && visionImages.length > 0 ? { images: visionImages } : {})
             })
           }
 
@@ -1099,6 +1139,26 @@ class AgentTurnManager {
       for (const toolCall of toolCalls) {
         if (toolCall.name === 'load_tools' || toolCall.name === 'load_all_tools') {
           const requestedCategory = String(toolCall.arguments?.category || 'all').toLowerCase().trim()
+          if (requestedCategory === 'mcp') {
+            const McpClientManager = require('../McpClientManager')
+            const mcpSchemas = await McpClientManager.getOllamaToolsSchema().catch(() => [])
+            const existingNames = new Set(dynamicMcpTools.map(t => t?.function?.name))
+            const added = []
+            for (const s of mcpSchemas) {
+              const sName = s?.function?.name
+              if (sName && !existingNames.has(sName)) {
+                dynamicMcpTools.push(s)
+                added.push(sName)
+              }
+            }
+            logger.info(`AgentTurnManager: Loaded MCP tools (+${added.length} tools).`)
+            channelHistory.messages.push({
+              role: 'user',
+              content: `[TOOL OBSERVATION for "${toolCall.name}"]: ${added.length > 0 ? `Unlocked ${added.length} MCP tool(s): ${added.join(', ')}. Call whichever tool you need now.` : 'No external MCP servers are currently enabled in config/mcp_servers.json.'}`
+            })
+            continue
+          }
+
           const catSet = TOOL_CATEGORIES[requestedCategory]
           const newlyUnlocked = []
           if (catSet) {
@@ -1147,7 +1207,7 @@ class AgentTurnManager {
             forceNoToolsNextStep = true
             channelHistory.messages.push({
               role: 'user',
-              content: `[SYSTEM: Loop cycle detected: Tool "${toolCall.name}" was already executed earlier in this turn with identical arguments and its output is already in the conversation above. Do NOT call any more tools. Formulate your final response to the user now.]`
+              content: `[SYSTEM: Tool calls are now disabled for this final step because "${toolCall.name}" was repeated with identical arguments. Do NOT say "Let me try..." or promise further searches/actions. Deliver your best, most complete final answer to the user RIGHT NOW using the information gathered above and your own knowledge.]`
             })
           } else {
             logger.info(`AgentTurnManager: Skipping duplicate tool execution for identical signature: ${toolSig}`)
@@ -1173,6 +1233,7 @@ class AgentTurnManager {
         }
 
         // Smart Loop / Cycle Detection
+        duplicateSkipCount = 0
         if (toolSig === lastToolSignature) {
           consecutiveSameToolCount++
         } else {
@@ -1253,11 +1314,19 @@ class AgentTurnManager {
           await interaction.showStatus(statusText).catch(() => {})
         }
 
-        // Sanitize observation and feed back into context
-        const sanitizedOutput = AgentTurnManager.sanitizeObservation(executionResult.output)
+        // Sanitize observation and feed back into context (preserving multimodal vision images if present)
+        let rawObs = executionResult.output
+        let visionImages = null
+        if (rawObs && typeof rawObs === 'object' && Array.isArray(rawObs._vision_images)) {
+          visionImages = rawObs._vision_images
+          const { _vision_images: _omit, ...rest } = rawObs
+          rawObs = rest
+        }
+        const sanitizedOutput = AgentTurnManager.sanitizeObservation(rawObs)
         channelHistory.messages.push({
           role: 'user',
-          content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`
+          content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`,
+          ...(visionImages && visionImages.length > 0 ? { images: visionImages } : {})
         })
       }
     }

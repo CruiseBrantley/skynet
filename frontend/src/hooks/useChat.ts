@@ -1,19 +1,23 @@
-import { useState, useEffect, useRef, useCallback } from "react";
-import type { ChatMessage, AuthUser, SSEPayload } from "../types";
+import { useState, useEffect, useCallback, useRef } from "react";
+import type { ChatMessage, ChatAttachment, AuthUser, SSEPayload, WebPrompt } from "../types";
 
 export function useChat(user: AuthUser | null) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [thinkingStatus, setThinkingStatus] = useState<string | null>(null);
-  const [lastSignature, setLastSignature] = useState<string>("");
+  const [activitySteps, setActivitySteps] = useState<string[]>([]);
+  const [activePrompt, setActivePrompt] = useState<WebPrompt | null>(null);
+  const [isRecovering, setIsRecovering] = useState(false);
+
+  const lastMessageIdRef = useRef<string | number | null>(null);
   const streamingRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     streamingRef.current = isStreaming;
   }, [isStreaming]);
 
-  const loadHistory = useCallback(async (isInitial = false) => {
-    if (streamingRef.current) return;
+  const fetchHistoryRaw = useCallback(async (): Promise<ChatMessage[] | null> => {
     try {
       let res = await fetch("/api/chat/history?limit=40").catch(() => null);
       if (!res || !res.ok) {
@@ -22,53 +26,129 @@ export function useChat(user: AuthUser | null) {
       if (res && res.ok) {
         const data = await res.json();
         if (Array.isArray(data.history)) {
-          if (data.history.length > 0) {
-            const latest = data.history[data.history.length - 1];
-            const sig = String(data.history.length) + "_" + String(latest.timestamp) + "_" + (latest.content || "").substring(0, 30);
-            if (isInitial || sig !== lastSignature) {
-              setLastSignature(sig);
-              setMessages(data.history);
-            }
-          } else if (isInitial) {
-            setMessages([]);
-          }
+          return data.history;
         }
       }
-    } catch (err) {
-      console.error("Failed to load conversation history:", err);
+    } catch (_) {}
+    return null;
+  }, []);
+
+  const loadHistory = useCallback(async (isInitial = false) => {
+    if (streamingRef.current) return;
+    const history = await fetchHistoryRaw();
+    if (!history) return;
+
+    if (history.length > 0) {
+      const latest = history[history.length - 1];
+      const latestId = latest.timestamp || latest.discordId || history.length;
+      if (latestId !== lastMessageIdRef.current || isInitial) {
+        lastMessageIdRef.current = latestId;
+        setMessages(history);
+      }
+    } else if (isInitial) {
+      setMessages([]);
     }
-  }, [lastSignature]);
+  }, [fetchHistoryRaw]);
 
   useEffect(() => {
     loadHistory(true);
     const interval = setInterval(() => {
       loadHistory(false);
-    }, 3500);
+    }, 5000);
     return () => clearInterval(interval);
-  }, [user, loadHistory]);
+  }, [loadHistory, user?.profileId]);
 
-  const sendMessage = async (text: string) => {
+  const stopStreaming = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  const answerPrompt = useCallback(async (promptId: string, answer: string) => {
+    const clean = answer.trim();
+    if (!promptId || !clean) return;
+    setActivePrompt(null);
+    setThinkingStatus(`Continuing with "${clean.slice(0, 60)}"...`);
+    try {
+      await fetch(`/api/chat/prompt/${encodeURIComponent(promptId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answer: clean })
+      });
+    } catch (_) {}
+  }, []);
+
+  const recoverFromStreamDrop = useCallback(async (sentAt: number): Promise<boolean> => {
+    setIsRecovering(true);
+    setThinkingStatus("Reconnecting — waiting for Skynet to finish...");
+
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+      const history = await fetchHistoryRaw();
+      if (history && history.length > 0) {
+        const latest = history[history.length - 1];
+        if (latest.role === "assistant" && (latest.timestamp || 0) >= sentAt - 2000) {
+          lastMessageIdRef.current = latest.timestamp || latest.discordId || history.length;
+          setMessages(history);
+          setIsRecovering(false);
+          return true;
+        }
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3000);
+        const onVisible = () => {
+          if (document.visibilityState === "visible") {
+            clearTimeout(timer);
+            document.removeEventListener("visibilitychange", onVisible);
+            resolve(undefined);
+          }
+        };
+        document.addEventListener("visibilitychange", onVisible, { once: true });
+      });
+    }
+
+    setIsRecovering(false);
+    return false;
+  }, [fetchHistoryRaw]);
+
+  const sendMessage = async (text: string, attachments: ChatAttachment[] = []) => {
     const trimmed = text.trim();
-    if (!trimmed || isStreaming) return;
+    if ((!trimmed && attachments.length === 0) || isStreaming) return;
 
-    const authorName = user ? (user.displayName || user.username) : "Guest";
+    const authorName = user?.displayName || user?.username || "User";
+    const sentAt = Date.now();
+    const attachmentSummary = attachments.length > 0
+      ? `\n\n${attachments.map((a) => `📎 ${a.name}`).join("  ")}`
+      : "";
     const optimisticUserMsg: ChatMessage = {
       role: "user",
-      content: trimmed,
+      content: (trimmed || "Attached file(s)") + attachmentSummary,
       author: authorName,
       source: "web",
-      timestamp: Date.now()
+      timestamp: sentAt
     };
 
     setMessages((prev) => [...prev, optimisticUserMsg]);
     setIsStreaming(true);
     setThinkingStatus("Skynet is thinking...");
+    setActivitySteps([]);
+    setActivePrompt(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed, stream: true, author: authorName })
+        body: JSON.stringify({
+          message: trimmed,
+          stream: true,
+          author: authorName,
+          ...(attachments.length > 0 ? { attachments } : {})
+        }),
+        signal: controller.signal
       });
 
       if (!response.body) {
@@ -98,8 +178,30 @@ export function useChat(user: AuthUser | null) {
           try {
             const payload: SSEPayload = JSON.parse(jsonStr);
 
+            if (payload.keepalive) continue;
+
+            if (payload.prompt) {
+              setActivePrompt(payload.prompt);
+              setThinkingStatus(`Waiting for your answer: ${payload.prompt.question}`);
+            }
+
+            if (payload.promptResolved) {
+              setActivePrompt((cur) => (cur && cur.id === payload.promptResolved?.id ? null : cur));
+            }
+
             if (payload.status) {
-              setThinkingStatus(payload.status);
+              const cleaned = payload.status.replace(/^\*+|\*+$/g, "").trim();
+              setThinkingStatus(cleaned);
+              if (cleaned && !cleaned.toLowerCase().startsWith("skynet is thinking")) {
+                setActivitySteps((prev) => {
+                  const items = cleaned.split("\n").map((s) => s.trim()).filter(Boolean);
+                  const merged = [...prev];
+                  for (const item of items) {
+                    if (!merged.includes(item)) merged.push(item);
+                  }
+                  return merged.slice(-12);
+                });
+              }
             }
 
             if (payload.token) {
@@ -111,20 +213,23 @@ export function useChat(user: AuthUser | null) {
                 if (last && last.role === "assistant") {
                   copy[copy.length - 1] = { ...last, content: assistantText };
                   return copy;
-                } else {
-                  return [...copy, {
+                }
+                return [
+                  ...copy,
+                  {
                     role: "assistant",
                     content: assistantText,
                     author: "Skynet",
                     source: "local",
                     timestamp: Date.now()
-                  }];
-                }
+                  }
+                ];
               });
             }
 
             if (payload.done && payload.replyContent) {
               setThinkingStatus(null);
+              setActivePrompt(null);
               assistantText = payload.replyContent;
               setMessages((prev) => {
                 const copy = [...prev];
@@ -132,20 +237,23 @@ export function useChat(user: AuthUser | null) {
                 if (last && last.role === "assistant") {
                   copy[copy.length - 1] = { ...last, content: assistantText };
                   return copy;
-                } else {
-                  return [...copy, {
+                }
+                return [
+                  ...copy,
+                  {
                     role: "assistant",
                     content: assistantText,
                     author: "Skynet",
                     source: "local",
                     timestamp: Date.now()
-                  }];
-                }
+                  }
+                ];
               });
             }
 
             if (payload.error) {
               setThinkingStatus(null);
+              setActivePrompt(null);
               setMessages((prev) => [
                 ...prev,
                 {
@@ -161,20 +269,31 @@ export function useChat(user: AuthUser | null) {
         }
       }
     } catch (err: any) {
-      setThinkingStatus(null);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: "Error: " + (err.message || "Network request failed"),
-          author: "Skynet",
-          source: "local",
-          timestamp: Date.now()
+      if (err?.name === "AbortError") {
+        setThinkingStatus(null);
+      } else {
+        // Safari/iOS/ngrok often drops long SSE streams while Skynet finishes in the background.
+        const recovered = await recoverFromStreamDrop(sentAt);
+        if (!recovered) {
+          setThinkingStatus(null);
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: "assistant",
+              content: "Error: " + (err?.message || "Network request failed"),
+              author: "Skynet",
+              source: "local",
+              timestamp: Date.now()
+            }
+          ]);
         }
-      ]);
+      }
     } finally {
+      abortControllerRef.current = null;
       setIsStreaming(false);
+      setIsRecovering(false);
       setThinkingStatus(null);
+      setActivePrompt(null);
       loadHistory(false);
     }
   };
@@ -182,7 +301,12 @@ export function useChat(user: AuthUser | null) {
   return {
     messages,
     isStreaming,
+    isRecovering,
     thinkingStatus,
-    sendMessage
+    activitySteps,
+    activePrompt,
+    sendMessage,
+    stopStreaming,
+    answerPrompt
   };
 }

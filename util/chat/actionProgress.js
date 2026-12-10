@@ -32,9 +32,43 @@ function formatActionDescription (name, args = {}, status = 'active') {
       desc = isDone ? `Read \`${file}\`` : `Reading \`${file}\`...`
       break
     }
-    case 'write_system_file': {
+    case 'inspect_codebase': {
+      const op = (args.operation || 'map').toLowerCase()
+      if (op === 'search') {
+        const q = (args.query || 'code').toString().slice(0, 40)
+        desc = isDone ? `Searched codebase for "${q}"` : `Searching codebase for "${q}"...`
+      } else if (op === 'find_files') {
+        const q = (args.query || '*').toString().slice(0, 40)
+        desc = isDone ? `Found files matching "${q}"` : `Finding files matching "${q}"...`
+      } else if (op === 'read') {
+        const file = args.file_path || args.path || 'file'
+        desc = isDone ? `Read \`${file}\`` : `Reading \`${file}\`...`
+      } else {
+        const prefix = args.path_prefix ? ` (${args.path_prefix})` : ''
+        desc = isDone ? `Mapped codebase${prefix}` : `Mapping codebase${prefix}...`
+      }
+      break
+    }
+    case 'write_system_file':
+    case 'host_edit_file': {
       const file = args.file_path || args.path || args.filename || 'file'
-      desc = isDone ? `Wrote \`${file}\`` : `Writing \`${file}\`...`
+      desc = isDone ? `Edited \`${file}\`` : `Editing \`${file}\`...`
+      break
+    }
+    case 'run_code': {
+      const lang = (args.language || 'python').toLowerCase()
+      desc = isDone ? `Ran ${lang} script` : `Running ${lang} script...`
+      break
+    }
+    case 'run_background_task': {
+      const label = (args.label || 'background task').toString().slice(0, 48)
+      desc = isDone ? `Started background task "${label}"` : `Starting background task "${label}"...`
+      break
+    }
+    case 'manage_mcp': {
+      const op = (args.operation || 'list').toLowerCase()
+      const target = args.name ? ` "${args.name}"` : ''
+      desc = isDone ? `Managed MCP (${op}${target})` : `Managing MCP (${op}${target})...`
       break
     }
     case 'web_search': {

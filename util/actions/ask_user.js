@@ -110,10 +110,6 @@ module.exports = {
       return { success: false, error: 'Parameter "question" is required for ask_user.' }
     }
 
-    if (!channel || typeof channel.send !== 'function') {
-      return { success: false, error: 'ask_user requires an interactive Discord channel.' }
-    }
-
     const rawOptions = Array.isArray(params.options)
       ? params.options.map(o => String(o || '').trim()).filter(Boolean).slice(0, MAX_BUTTON_OPTIONS)
       : []
@@ -129,9 +125,26 @@ module.exports = {
       Math.max(MIN_TIMEOUT_SECONDS, parseInt(params.timeout_seconds, 10) || DEFAULT_TIMEOUT_SECONDS)
     )
     const timeoutMs = timeoutSec * 1000
+    const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+
+    // Web UI interactive prompt bridge (when invoked from streaming Web Chat)
+    if (context?.interaction && typeof context.interaction.askWebPrompt === 'function') {
+      logger.info(`ask_user: Sending interactive prompt "${question.slice(0, 60)}" to Web UI`)
+      return await context.interaction.askWebPrompt({
+        id: nonce,
+        question,
+        options: rawOptions,
+        defaultOption,
+        defaultIndex,
+        timeoutSeconds: timeoutSec
+      })
+    }
+
+    if (!channel || typeof channel.send !== 'function') {
+      return { success: false, error: 'ask_user requires an interactive Discord or Web channel.' }
+    }
 
     const requesterId = context.userId || context.user?.id || context.interaction?.user?.id || null
-    const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
 
     const actionHint = rawOptions.length > 0 ? 'Click a button or reply in chat' : 'Reply in chat with your answer'
     const timeoutHint = defaultOption

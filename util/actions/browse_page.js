@@ -2,17 +2,60 @@ const puppeteer = require('puppeteer')
 const logger = require('../../logger')
 
 const MAX_STEPS = 15
-const MAX_WAIT_MS = 5000
+const MAX_WAIT_MS = 2500
+const MAX_TOTAL_WAIT_MS = 4000
 const DEFAULT_TIMEOUT_MS = 25000
 const MAX_TIMEOUT_MS = 45000
 const MAX_TEXT_CHARS = 12000
 const MAX_CAPTURED_JSON_CHARS = 10000
 const MAX_CAPTURED_JSON_RESPONSES = 8
+const MAX_DISCOVERED_APIS = 5
 const MAX_SESSIONS = 3
 const SESSION_TTL_MS = 120000
 const BROWSER_IDLE_CLOSE_MS = 120000
 
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+const BLOCKED_TRACKER_PATTERNS = [
+  'googletagmanager.com',
+  'google-analytics.com',
+  'doubleclick.net',
+  'facebook.net',
+  'connect.facebook.net',
+  'analytics.tiktok.com',
+  'api2.branch.io',
+  'segment.io',
+  'hotjar.com',
+  'clarity.ms',
+  'newrelic.com',
+  'nr-data.net',
+  'datadoghq.com',
+  'sentry.io'
+]
+
+const IGNORED_API_DISCOVERY_PATTERNS = [
+  ...BLOCKED_TRACKER_PATTERNS,
+  'cookielaw.org',
+  'onetrust.com',
+  'maps.googleapis.com',
+  'fonts.googleapis.com',
+  'gstatic.com',
+  'recaptcha',
+  'hcaptcha',
+  'cloudflareinsights.com'
+]
+
+function isNoiseApiUrl (url) {
+  const lower = String(url || '').toLowerCase()
+  return IGNORED_API_DISCOVERY_PATTERNS.some(p => lower.includes(p))
+}
+
+async function settleAfterInteraction (page, timeoutMs = 1800) {
+  await new Promise(resolve => setTimeout(resolve, 250))
+  if (typeof page.waitForNetworkIdle === 'function') {
+    await page.waitForNetworkIdle({ idleTime: 350, timeout: timeoutMs }).catch(() => {})
+  }
+}
 
 let sharedBrowser = null
 let browserIdleTimer = null
@@ -227,7 +270,7 @@ async function dismissCookieBanners (page) {
   }
 }
 
-async function executeStep (page, step, navTimeoutMs) {
+async function executeStep (page, step, navTimeoutMs, budget = { waitRemainingMs: MAX_TOTAL_WAIT_MS }) {
   const action = String(step?.action || '').toLowerCase().trim()
   if (!action) return { action: 'unknown', ok: false, error: 'Missing step.action' }
 
@@ -238,7 +281,12 @@ async function executeStep (page, step, navTimeoutMs) {
     }
 
     if (action === 'wait') {
-      const ms = Math.min(MAX_WAIT_MS, Math.max(100, parseInt(step.ms, 10) || 1000))
+      if (budget.waitRemainingMs <= 0) {
+        return { action, ok: true, ms: 0, note: 'wait budget capped' }
+      }
+      const requested = Math.min(MAX_WAIT_MS, Math.max(100, parseInt(step.ms, 10) || 800))
+      const ms = Math.min(requested, budget.waitRemainingMs)
+      budget.waitRemainingMs -= ms
       await new Promise(resolve => setTimeout(resolve, ms))
       return { action, ok: true, ms }
     }
@@ -260,7 +308,7 @@ async function executeStep (page, step, navTimeoutMs) {
     }
 
     if (action === 'wait_for_text') {
-      const target = String(step.text || '').trim().toLowerCase()
+      const target = String(step.text ?? step.matched ?? step.value ?? '').trim().toLowerCase()
       if (!target) return { action, ok: false, error: 'Missing text' }
       await page.waitForFunction(
         (needle) => document.body && document.body.innerText.toLowerCase().includes(needle),
@@ -304,12 +352,12 @@ async function executeStep (page, step, navTimeoutMs) {
       if (!step.selector) return { action, ok: false, error: 'Missing selector' }
       await page.waitForSelector(step.selector, { visible: true, timeout: Math.min(navTimeoutMs, 8000) })
       await page.click(step.selector)
-      await new Promise(resolve => setTimeout(resolve, 600))
+      await settleAfterInteraction(page)
       return { action, ok: true, selector: step.selector }
     }
 
     if (action === 'click_text') {
-      const target = String(step.text || '').trim().toLowerCase()
+      const target = String(step.text ?? step.matched ?? step.label ?? step.value ?? '').trim().toLowerCase()
       const nearText = String(step.near_text || '').trim().toLowerCase()
       const matchIndex = Number.isInteger(step.index) && step.index >= 0 ? step.index : 0
       if (!target) return { action, ok: false, error: 'Missing text' }
@@ -385,12 +433,12 @@ async function executeStep (page, step, navTimeoutMs) {
       if (!targetInfo.alreadyClicked && page.mouse && typeof page.mouse.click === 'function') {
         await page.mouse.click(targetInfo.x, targetInfo.y)
       }
-      await new Promise(resolve => setTimeout(resolve, 800))
+      await settleAfterInteraction(page)
       return { action, ok: true, matched: targetInfo.matched }
     }
 
     if (action === 'type') {
-      const text = String(step.text ?? '')
+      const text = String(step.text ?? step.value ?? '')
       let selector = step.selector
       if (!selector) {
         selector = await page.evaluate(() => {
@@ -416,7 +464,7 @@ async function executeStep (page, step, navTimeoutMs) {
       await page.type(selector, text, { delay: 25 })
       if (step.press_enter || step.pressEnter) {
         await page.keyboard.press('Enter')
-        await new Promise(resolve => setTimeout(resolve, 1000))
+        await settleAfterInteraction(page)
       }
       return { action, ok: true, selector, typed: text.slice(0, 60) }
     }
@@ -490,7 +538,7 @@ module.exports = {
     },
     session_id: {
       type: 'string',
-      description: 'Optional session_id from a previous browse_page call with keep_open=true to continue interacting with the same tab.'
+      description: 'IMPORTANT: When continuing on a tab opened with keep_open=true, pass ONLY session_id + steps (omit url) to avoid reloading from scratch.'
     },
     keep_open: {
       type: 'boolean',
@@ -526,7 +574,7 @@ module.exports = {
           amount: { type: 'number', description: 'Pixels to scroll (for action="scroll")' }
         }
       },
-      description: 'Optional sequence of up to 15 interactive steps to perform after navigation (or on an existing session).'
+      description: 'Optional sequence of up to 15 interactive steps. Clicks and typing auto-settle on network/DOM activity — avoid adding manual wait steps (total wait budget is capped at 4s).'
     },
     extract_selector: {
       type: 'string',
@@ -551,6 +599,10 @@ module.exports = {
     include_elements: {
       type: 'boolean',
       description: 'Include up to 50 visible buttons, inputs, selects, and options (prioritizing <main>/dialogs/listboxes) so you can interact in follow-up steps (defaults to true when keep_open=true).'
+    },
+    screenshot: {
+      type: 'boolean',
+      description: 'Capture a JPEG screenshot of the rendered viewport so your vision model can visually inspect charts, layouts, maps, or canvas content (default: false).'
     },
     timeout_ms: {
       type: 'number',
@@ -612,7 +664,8 @@ module.exports = {
         await page.setRequestInterception(true)
         page.on('request', (req) => {
           const type = req.resourceType()
-          if (type === 'image' || type === 'media' || type === 'font') {
+          const reqUrl = (req.url() || '').toLowerCase()
+          if (type === 'image' || type === 'media' || type === 'font' || BLOCKED_TRACKER_PATTERNS.some(p => reqUrl.includes(p))) {
             req.abort().catch(() => {})
           } else {
             req.continue().catch(() => {})
@@ -636,27 +689,44 @@ module.exports = {
         } catch (_) {}
       }
 
-      if (captureFilter) {
-        const isWildcard = captureFilter === '*'
-        responseListener = async (res) => {
-          try {
-            if (capturedJson.length >= MAX_CAPTURED_JSON_RESPONSES || capturedBytes >= MAX_CAPTURED_JSON_CHARS) return
-            const resUrl = res.url() || ''
-            if (!isWildcard && !resUrl.toLowerCase().includes(captureFilter)) return
-            const ct = (res.headers()?.['content-type'] || '').toLowerCase()
-            if (!ct.includes('json')) return
-            const text = await res.text().catch(() => '')
-            if (!text) return
+      const discoveredApisMap = new Map()
+      const isWildcard = captureFilter === '*'
+      responseListener = async (res) => {
+        try {
+          const resUrl = res.url() || ''
+          const ct = (res.headers()?.['content-type'] || '').toLowerCase()
+          if (!ct.includes('json')) return
+
+          const wantsExplicitCapture = Boolean(captureFilter) && (isWildcard || resUrl.toLowerCase().includes(captureFilter))
+          const wantsPassiveDiscovery = !isNoiseApiUrl(resUrl) && res.status() >= 200 && res.status() < 400
+          if (!wantsExplicitCapture && !wantsPassiveDiscovery) return
+
+          const text = await res.text().catch(() => '')
+          if (!text) return
+
+          let topKeys = []
+          if (wantsPassiveDiscovery || isWildcard) {
+            try {
+              const parsed = JSON.parse(text)
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                topKeys = Object.keys(parsed).slice(0, 10)
+              } else if (Array.isArray(parsed)) {
+                topKeys = [`Array(${parsed.length})`]
+              }
+            } catch (_) {}
+          }
+
+          if (wantsPassiveDiscovery && text.length >= 40) {
+            discoveredApisMap.set(resUrl, {
+              url: resUrl.slice(0, 220),
+              status: res.status(),
+              size: text.length,
+              top_keys: topKeys
+            })
+          }
+
+          if (wantsExplicitCapture && capturedJson.length < MAX_CAPTURED_JSON_RESPONSES && capturedBytes < MAX_CAPTURED_JSON_CHARS) {
             if (isWildcard) {
-              let topKeys = []
-              try {
-                const parsed = JSON.parse(text)
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                  topKeys = Object.keys(parsed).slice(0, 12)
-                } else if (Array.isArray(parsed)) {
-                  topKeys = [`Array(${parsed.length})`]
-                }
-              } catch (_) {}
               const preview = text.slice(0, 400)
               capturedBytes += preview.length
               capturedJson.push({ url: resUrl, status: res.status(), size: text.length, top_keys: topKeys, preview })
@@ -666,28 +736,31 @@ module.exports = {
               capturedBytes += snippet.length
               capturedJson.push({ url: resUrl, status: res.status(), body: snippet })
             }
-          } catch (_) {}
-        }
-        page.on('response', responseListener)
+          }
+        } catch (_) {}
       }
+      page.on('response', responseListener)
 
       if (validatedUrl) {
-        logger.info(`browse_page: Navigating to ${validatedUrl}`)
-        await page.goto(validatedUrl, { waitUntil: 'networkidle2', timeout: timeoutMs }).catch(async (navErr) => {
-          if (String(navErr.message || '').toLowerCase().includes('timeout')) {
-            logger.info(`browse_page: networkidle2 timed out for ${validatedUrl}; proceeding with loaded DOM.`)
-          } else {
-            throw navErr
+        const currentUrl = !createdFreshPage ? page.url() : ''
+        if (!createdFreshPage && currentUrl === validatedUrl) {
+          logger.info(`browse_page: Reusing open session ${sessionId} already at ${validatedUrl} (skipping reload)`)
+        } else {
+          logger.info(`browse_page: Navigating to ${validatedUrl}`)
+          await page.goto(validatedUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+          if (typeof page.waitForNetworkIdle === 'function') {
+            await page.waitForNetworkIdle({ idleTime: 400, timeout: 3000 }).catch(() => {})
           }
-        })
-        if (dismissBanners) {
-          await dismissCookieBanners(page)
+          if (dismissBanners) {
+            await dismissCookieBanners(page)
+          }
         }
       }
 
       const stepResults = []
+      const waitBudget = { waitRemainingMs: MAX_TOTAL_WAIT_MS }
       for (const step of steps) {
-        const res = await executeStep(page, step, timeoutMs)
+        const res = await executeStep(page, step, timeoutMs, waitBudget)
         stepResults.push(res)
       }
 
@@ -779,6 +852,15 @@ module.exports = {
         }
       }
 
+      let screenshotBase64 = null
+      if (params.screenshot && typeof page.screenshot === 'function') {
+        try {
+          screenshotBase64 = await page.screenshot({ type: 'jpeg', quality: 75, encoding: 'base64' })
+        } catch (shotErr) {
+          logger.warn(`browse_page: Screenshot failed: ${shotErr.message}`)
+        }
+      }
+
       if (keepOpen) {
         touchSession(sessionId, page)
       } else {
@@ -802,6 +884,10 @@ module.exports = {
         ? extracted.text.slice(0, MAX_TEXT_CHARS) + '\n...(truncated)'
         : extracted.text
 
+      const discoveredApis = [...discoveredApisMap.values()]
+        .sort((a, b) => b.size - a.size)
+        .slice(0, MAX_DISCOVERED_APIS)
+
       return {
         success: true,
         url: finalUrl,
@@ -813,6 +899,8 @@ module.exports = {
         ...(extracted.elements ? { interactive_elements: extracted.elements } : {}),
         ...(extracted.links ? { links: extracted.links } : {}),
         ...(capturedJson.length > 0 ? { captured_json: capturedJson } : {}),
+        ...(discoveredApis.length > 0 ? { discovered_apis: discoveredApis } : {}),
+        ...(screenshotBase64 ? { screenshot_captured: true, _vision_images: [screenshotBase64] } : {}),
         duration_ms: Date.now() - startTime
       }
     } catch (err) {

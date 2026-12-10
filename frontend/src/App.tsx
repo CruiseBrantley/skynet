@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect } from "react";
 import styles from "./App.module.css";
 import { Header } from "./components/Header/Header";
@@ -46,17 +45,42 @@ export const App: React.FC = () => {
     }
   };
 
-  const { messages, isStreaming, thinkingStatus, sendMessage } = useChat(user);
+  const {
+    messages,
+    isStreaming,
+    isRecovering,
+    thinkingStatus,
+    activitySteps,
+    activePrompt,
+    sendMessage,
+    stopStreaming,
+    answerPrompt
+  } = useChat(user);
 
   return (
     <div className={styles.appContainer}>
-      <Header user={user} providers={providers} onLogout={handleLogout} />
+      <Header
+        user={user}
+        providers={providers}
+        onLogout={handleLogout}
+        isStreaming={isStreaming}
+      />
       <ChatContainer
         messages={messages}
         isStreaming={isStreaming}
+        isRecovering={isRecovering}
         thinkingStatus={thinkingStatus}
+        activitySteps={activitySteps}
+        activePrompt={activePrompt}
+        user={user}
+        onQuickPrompt={sendMessage}
+        onAnswerPrompt={answerPrompt}
       />
-      <ChatInput onSend={sendMessage} disabled={isStreaming} />
+      <ChatInput
+        onSend={sendMessage}
+        onStop={stopStreaming}
+        disabled={isStreaming}
+      />
     </div>
   );
 };

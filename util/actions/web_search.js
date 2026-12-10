@@ -9,21 +9,49 @@ const PAGE_FETCH_TIMEOUT_MS = 1800
 const WIKI_TIMEOUT_MS = 1500
 const DISTILL_THRESHOLD_CHARS = 6500
 
+function isValidHttpUrl (raw) {
+  if (!raw || typeof raw !== 'string') return false
+  try {
+    const u = new URL(raw.trim())
+    return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname && u.hostname.includes('.'))
+  } catch (_) {
+    return false
+  }
+}
+
+function urlToSearchQuery (rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    const slug = decodeURIComponent(u.pathname || '')
+      .replace(/\.(html?|php|aspx?|jsp)$/i, '')
+      .replace(/^\/(p|dp|gp\/product|product|products|shop|item)\//i, '')
+      .replace(/[-_/]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (slug.length >= 4) return slug.slice(0, 120)
+    return u.hostname.replace(/^www\./i, '')
+  } catch (_) {
+    return rawUrl
+  }
+}
+
 /**
  * Primary fast local meta-search via self-hosted SearXNG JSON API.
  * Returns { results, answers, infoboxes } or null if unconfigured/unavailable.
  */
-async function searchViaSearXNG (query) {
+async function searchViaSearXNG (query, { category = 'general' } = {}) {
   const baseUrl = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '')
   if (!baseUrl) return null
 
   try {
     const start = Date.now()
+    const isImages = category === 'images'
     const res = await axios.get(`${baseUrl}/search`, {
       params: {
         q: query,
         format: 'json',
-        language: 'en'
+        language: 'en',
+        ...(isImages ? { categories: 'images' } : {})
       },
       timeout: SEARXNG_TIMEOUT_MS
     })
@@ -31,11 +59,30 @@ async function searchViaSearXNG (query) {
     const data = res?.data
     if (!data || !Array.isArray(data.results)) return null
 
+    if (isImages) {
+      const seenImg = new Set()
+      const images = []
+      for (const r of data.results) {
+        const imgUrl = (r.img_src || '').trim()
+        if (!imgUrl || !/^https?:\/\//i.test(imgUrl) || seenImg.has(imgUrl)) continue
+        seenImg.add(imgUrl)
+        images.push({
+          title: (r.title || 'Image').trim(),
+          imageUrl: imgUrl,
+          pageUrl: (r.url || '').trim(),
+          resolution: r.resolution || ''
+        })
+        if (images.length >= 8) break
+      }
+      logger.info(`web_search: SearXNG returned ${images.length} image result(s) in ${Date.now() - start}ms`)
+      return { results: [], answers: [], infoboxes: [], images }
+    }
+
     const seen = new Set()
     const results = []
     for (const r of data.results) {
-      const link = r.url || ''
-      if (!link || seen.has(link)) continue
+      const link = (r.url || '').trim()
+      if (!isValidHttpUrl(link) || seen.has(link)) continue
       seen.add(link)
       results.push({
         title: (r.title || '').trim(),
@@ -148,16 +195,32 @@ async function searchViaGoogleGrounding (query) {
 
 module.exports = {
   name: 'web_search',
-  description: 'Searches the web and fetches static page text/Wikipedia for news, patch notes, reviews, general research, or finding URLs. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first. For JavaScript-rendered SPAs, store locators, dynamic menus, or pages requiring clicks/typing/geolocation, use browse_page instead.',
+  description: 'Searches the web (general pages or direct image URLs via type="images") and fetches static page text/Wikipedia for news, patch notes, reviews, images, general research, or finding URLs. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first. For JavaScript-rendered SPAs, store locators, dynamic menus, or pages requiring clicks/typing/geolocation, use browse_page instead.',
   schema: {
-    query: 'The search query or target URL to investigate.'
+    query: 'The search query or target URL to investigate.',
+    type: {
+      type: 'string',
+      description: 'Optional search type: "general" (default) or "images" (returns verified direct image URLs and source links).'
+    }
   },
   execute: async (bot, channel, params, context) => {
     const query = params.query || params.message || params.url || ''
     if (!query) return '[SYSTEM: Error - No search query or URL provided.]'
 
+    const searchType = String(params.type || 'general').toLowerCase().trim()
     const startTime = Date.now()
-    logger.info(`Action: web_search executing for: "${query}"`)
+    logger.info(`Action: web_search (${searchType}) executing for: "${query}"`)
+
+    if (searchType === 'images') {
+      const imgRes = await searchViaSearXNG(query, { category: 'images' })
+      if (imgRes && Array.isArray(imgRes.images) && imgRes.images.length > 0) {
+        const formatted = imgRes.images
+          .map((img, i) => `${i + 1}. **${img.title}**${img.resolution ? ` (${img.resolution})` : ''}\n   - Image URL: ${img.imageUrl}${img.pageUrl ? `\n   - Source: ${img.pageUrl}` : ''}`)
+          .join('\n')
+        return `[SYSTEM: Image Search Results for "${query}" (${imgRes.images.length} images found in ${Date.now() - startTime}ms)]:\n\n${formatted}\n\nShare the relevant direct image URLs cleanly with the user.`
+      }
+      return `[SYSTEM: No direct image results found for "${query}". Try a broader query or use type="general".]`
+    }
 
     const extractedUrls = extractUrls(query)
     const contentSources = []
@@ -186,11 +249,20 @@ module.exports = {
 
     // 2. Live Web Search (SearXNG primary -> Puppeteer fallback) + Wikipedia in parallel
     if (contentSources.length === 0) {
+      // If direct URL fetch failed (e.g. bot wall/403), convert tracking URLs into a clean slug query
+      let effectiveQuery = query
+      if (extractedUrls.length > 0) {
+        const nonUrlText = extractedUrls.reduce((acc, u) => acc.replace(u, ' '), query).replace(/\s+/g, ' ').trim()
+        const slugQuery = urlToSearchQuery(extractedUrls[0])
+        effectiveQuery = nonUrlText ? `${nonUrlText} ${slugQuery}`.trim() : slugQuery
+        logger.info(`web_search: Direct URL fetch yielded no text; falling back to clean search query: "${effectiveQuery}"`)
+      }
+
       const webSearchPromise = (async () => {
         const localSources = []
         let searchResults = []
 
-        const searx = await searchViaSearXNG(query)
+        const searx = await searchViaSearXNG(effectiveQuery)
         if (searx) {
           for (const answer of searx.answers) {
             localSources.push({
@@ -201,7 +273,7 @@ module.exports = {
           for (const box of searx.infoboxes) {
             if (box.content) {
               localSources.push({
-                source: `Infobox: ${box.infobox || query}`,
+                source: `Infobox: ${box.infobox || effectiveQuery}`,
                 content: box.content.substring(0, 1200)
               })
             }
@@ -210,8 +282,8 @@ module.exports = {
         } else {
           try {
             const puppeteerSearch = require('../puppeteerSearch')
-            logger.info(`web_search: Launching headless browser search for "${query}"...`)
-            searchResults = await puppeteerSearch.performSearch(query) || []
+            logger.info(`web_search: Launching headless browser search for "${effectiveQuery}"...`)
+            searchResults = await puppeteerSearch.performSearch(effectiveQuery) || []
           } catch (pupErr) {
             logger.info(`web_search: Headless browser search skipped: ${pupErr.message}`)
           }
@@ -229,7 +301,7 @@ module.exports = {
 
           // Fetch full page text for top 2 non-Wikipedia links with a tight timeout
           const pageCandidates = searchResults
-            .filter(item => item.link && item.link.startsWith('http') && !item.link.includes('wikipedia.org'))
+            .filter(item => isValidHttpUrl(item.link) && !item.link.includes('wikipedia.org'))
             .slice(0, 2)
 
           const fetchedPages = await Promise.all(

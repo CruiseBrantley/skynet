@@ -1,0 +1,121 @@
+.promptWrapper {
+  width: 100%;
+  padding-inline-start: 44px;
+  animation: slideUp 0.2s ease-out;
+}
+
+.promptCard {
+  background: var(--bg-surface);
+  border: 1px solid rgba(138, 180, 248, 0.3);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-width: 600px;
+}
+
+.headerRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.badge {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.countdown {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.question {
+  font-size: 0.95rem;
+  color: var(--text-bright);
+  line-height: 1.5;
+}
+
+.optionsRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.optionBtn {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  padding: 0.45rem 0.95rem;
+  font-size: 0.86rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+
+.optionBtn:hover {
+  background: rgba(138, 180, 248, 0.15);
+  border-color: var(--accent);
+}
+
+.primaryOption {
+  background: rgba(75, 144, 255, 0.2);
+  border-color: rgba(138, 180, 248, 0.55);
+  color: var(--text-bright);
+}
+
+.customForm {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.customInput {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 0.48rem 0.9rem;
+  font-size: 0.88rem;
+  outline: none;
+}
+
+.customInput:focus {
+  border-color: var(--accent);
+}
+
+.replyBtn {
+  background: var(--accent-strong);
+  color: #ffffff;
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 0.45rem 1rem;
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.replyBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@media (max-width: 560px) {
+  .promptWrapper {
+    padding-inline-start: 0;
+  }
+}
+
+@keyframes slideUp {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}

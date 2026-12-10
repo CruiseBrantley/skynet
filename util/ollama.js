@@ -416,9 +416,17 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       }
       const isStream = typeof onToken === 'function'
       const localAbort = new AbortController()
+      const localPayload = {
+        ...payload,
+        model: localModel,
+        stream: isStream,
+        keep_alive: payload.keep_alive || '2m',
+        // Small local emergency fallback models (e.g. qwen3.5:4b) can burn their output in thinking tokens
+        ...(fallbackLevel === 3 ? { think: false } : {})
+      }
       const response = await axios.post(
         localUrl,
-        { ...payload, model: localModel, stream: isStream, keep_alive: payload.keep_alive || '2m' },
+        localPayload,
         {
           timeout: isStream ? ollamaTtftMs : 180000,
           ...(isStream ? { responseType: 'stream', signal: localAbort.signal } : {})
@@ -645,7 +653,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     const secondaryPort = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
     const secondaryUrl = `http://${secondaryHost}:${secondaryPort}${endpoint}`
     const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL || 'qwen3.5:9b'
-    const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 16384
+    const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 24576
     const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 60000
     const ollamaInactivityMs = parseInt(process.env.OLLAMA_INACTIVITY_MS, 10) || 15000
     const timeoutMs = 180000
@@ -653,8 +661,24 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     const cappedOptions = payload.options
       ? { ...payload.options, num_ctx: Math.min(payload.options.num_ctx || secondaryMaxCtx, secondaryMaxCtx) }
       : { num_ctx: secondaryMaxCtx }
+
+    // Guard against HTTP 400 context-overflow on the secondary 9B node by trimming old middle turns
+    let trimmedMessages = payload.messages
+    if (Array.isArray(payload.messages) && payload.messages.length > 8) {
+      const MAX_SECONDARY_PROMPT_CHARS = 36000
+      const totalChars = payload.messages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+      if (totalChars > MAX_SECONDARY_PROMPT_CHARS) {
+        const sysMsgs = payload.messages.filter(m => m.role === 'system')
+        const nonSys = payload.messages.filter(m => m.role !== 'system')
+        const keptTail = nonSys.slice(-6)
+        trimmedMessages = [...sysMsgs, ...keptTail]
+        logger.info(`querySecondaryRemote: Trimmed conversation from ${payload.messages.length} to ${trimmedMessages.length} messages to fit ${secondaryMaxCtx} ctx.`)
+      }
+    }
+
     const secondaryPayload = {
       ...payload,
+      ...(trimmedMessages ? { messages: trimmedMessages } : {}),
       model: secondaryModel,
       stream: isStream,
       keep_alive: payload.keep_alive || '5m',
@@ -1044,7 +1068,7 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
           agentMemory.semanticSearch(semanticQuery, effectiveMemoryScope, {
             channelId,
             topK: 5,
-            minScore: 0.55
+            minScore: 0.62
           }),
           new Promise(resolve => {
             semTimer = setTimeout(() => resolve([]), 1500)

@@ -12,7 +12,7 @@ const server = express()
 const port = process.env.TWITCH_LISTEN_PORT
 const configPath = path.join(__dirname, '../config/announcements.json')
 
-server.use(express.json())
+server.use(express.json({ limit: '15mb' }))
 
 let streamID
 let oauthToken
@@ -483,10 +483,27 @@ function setupServer (coreOrBot, database) {
     }
   })
 
+  const pendingWebPrompts = new Map()
+
+  server.post('/api/chat/prompt/:id', (req, res) => {
+    const promptId = String(req.params.id || '').trim()
+    const answer = String(req.body?.answer || '').trim()
+    if (!promptId || !answer) {
+      return res.status(400).json({ success: false, error: 'Missing prompt id or answer.' })
+    }
+    const entry = pendingWebPrompts.get(promptId)
+    if (!entry) {
+      return res.status(404).json({ success: false, error: 'Prompt expired or already answered.' })
+    }
+    entry.resolveAnswer(answer)
+    return res.status(200).json({ success: true })
+  })
+
   // Direct Web & CLI API Chat Endpoint (POST /api/chat)
   server.post('/api/chat', async (req, res) => {
-    const { message, user_id: requestedUserId, stream = false, author = null } = req.body || {}
-    if (!message || typeof message !== 'string' || !message.trim()) {
+    const { message = '', user_id: requestedUserId, stream = false, author = null, attachments = [] } = req.body || {}
+    const safeAttachments = Array.isArray(attachments) ? attachments.slice(0, 4) : []
+    if ((!message || typeof message !== 'string' || !message.trim()) && safeAttachments.length === 0) {
       return res.status(400).json({ success: false, error: 'Missing required field "message".' })
     }
 
@@ -550,10 +567,44 @@ function setupServer (coreOrBot, database) {
       }
     }
 
+    let sseKeepalive = null
     try {
       // Hydrate local context
       const promptOptions = { isOwner, isDM: true, guildId: null, userId: isOwner ? process.env.OWNER_ID : userId }
       const storedHistory = conversationStore.getHistory(profileId, 20)
+      // Process any uploaded Web Chat attachments (images -> multimodal vision, text/JSON/CSV -> inline context)
+      const uploadedImages = []
+      const attachedTextBlocks = []
+      for (const att of safeAttachments) {
+        if (!att || typeof att.data !== 'string') continue
+        const attName = String(att.name || 'attachment').slice(0, 80)
+        const attType = String(att.type || '').toLowerCase()
+        if (attType.startsWith('image/') || att.data.startsWith('data:image/')) {
+          const b64 = att.data.includes(',') ? att.data.split(',')[1] : att.data
+          if (b64) uploadedImages.push(b64)
+        } else {
+          // Decode text-based files (UTF-8 or base64 data URL)
+          let decoded = ''
+          try {
+            if (att.data.startsWith('data:')) {
+              const b64 = att.data.split(',')[1] || ''
+              decoded = Buffer.from(b64, 'base64').toString('utf8')
+            } else {
+              decoded = att.data
+            }
+          } catch (_) {}
+          if (decoded.trim()) {
+            const snippet = decoded.length > 12000 ? decoded.slice(0, 12000) + '\n...(truncated)' : decoded
+            attachedTextBlocks.push(`[Attached File: ${attName}]\n${snippet}`)
+          }
+        }
+      }
+
+      const trimmedMessage = (typeof message === 'string' ? message.trim() : '') || (uploadedImages.length > 0 ? 'Analyze the attached image(s).' : 'Analyze the attached file(s).')
+      const userPromptText = attachedTextBlocks.length > 0
+        ? `${trimmedMessage}\n\n${attachedTextBlocks.join('\n\n')}`
+        : trimmedMessage
+
       const channelHistory = {
         messages: [
           { role: 'system', content: getBasePrompt(promptOptions) },
@@ -565,16 +616,31 @@ function setupServer (coreOrBot, database) {
               content: isAssistant ? clean : (m.author ? `@${m.author}: ${clean}` : clean)
             }
           }),
-          { role: 'user', content: `@${authorName}: ${message}` }
+          {
+            role: 'user',
+            content: `@${authorName}: ${userPromptText}`,
+            ...(uploadedImages.length > 0 ? { images: uploadedImages } : {})
+          }
         ]
       }
 
       if (stream) {
+        if (typeof req.setTimeout === 'function') req.setTimeout(0)
+        if (typeof res.setTimeout === 'function') res.setTimeout(0)
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
         res.setHeader('Cache-Control', 'no-cache, no-transform')
         res.setHeader('Connection', 'keep-alive')
         res.setHeader('X-Accel-Buffering', 'no') // Disable proxy buffering (Nginx, Lighttpd)
         res.flushHeaders?.()
+        sseKeepalive = setInterval(() => {
+          try {
+            if (!res.writableEnded) {
+              res.write('data: {"keepalive":true}\n\n')
+              if (typeof res.flush === 'function') res.flush()
+            }
+          } catch (_) {}
+        }, 10000)
+        if (sseKeepalive.unref) sseKeepalive.unref()
       }
 
       const { createStatusHeartbeat } = require('../util/chat/statusHeartbeat')
@@ -601,6 +667,69 @@ function setupServer (coreOrBot, database) {
           }
           res.write(`data: ${JSON.stringify({ token })}\n\n`)
           if (typeof res.flush === 'function') res.flush()
+        }
+
+        interaction.askWebPrompt = ({ id, question, options = [], defaultOption = '', defaultIndex = -1, timeoutSeconds = 60 }) => {
+          return new Promise((resolve) => {
+            let settled = false
+            const cleanup = () => {
+              pendingWebPrompts.delete(id)
+              clearTimeout(timer)
+            }
+            const resolveAnswer = (answer) => {
+              if (settled) return
+              settled = true
+              cleanup()
+              const idx = options.findIndex(o => o.toLowerCase() === answer.toLowerCase())
+              if (!res.writableEnded) {
+                res.write(`data: ${JSON.stringify({ promptResolved: { id, answer } })}\n\n`)
+                if (typeof res.flush === 'function') res.flush()
+              }
+              resolve({
+                success: true,
+                answered: true,
+                answer,
+                via: idx >= 0 ? 'button' : 'message',
+                ...(idx >= 0 ? { selectedIndex: idx } : {})
+              })
+            }
+            const timer = setTimeout(() => {
+              if (settled) return
+              settled = true
+              cleanup()
+              if (!res.writableEnded) {
+                res.write(`data: ${JSON.stringify({ promptResolved: { id, timedOut: true, defaultOption } })}\n\n`)
+                if (typeof res.flush === 'function') res.flush()
+              }
+              if (defaultOption) {
+                resolve({
+                  success: true,
+                  answered: false,
+                  timedOut: true,
+                  defaultUsed: true,
+                  answer: defaultOption,
+                  via: 'default',
+                  selectedIndex: defaultIndex,
+                  message: `User did not respond within ${timeoutSeconds}s. Proceed automatically using the default option: "${defaultOption}". Mention briefly in your reply that you used the default.`
+                })
+              } else {
+                resolve({
+                  success: true,
+                  answered: false,
+                  timedOut: true,
+                  defaultUsed: false,
+                  message: `User did not respond within ${timeoutSeconds}s and no default was set. If this was a destructive or irreversible action, cancel safely; otherwise proceed with your best reasonable assumption or explain what is needed.`
+                })
+              }
+            }, timeoutSeconds * 1000)
+            if (timer.unref) timer.unref()
+
+            pendingWebPrompts.set(id, { resolveAnswer })
+            if (!res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ prompt: { id, question, options, defaultOption, timeoutSeconds } })}\n\n`)
+              if (typeof res.flush === 'function') res.flush()
+            }
+          })
         }
 
         interaction.showStatus = async (text) => {
@@ -697,6 +826,10 @@ function setupServer (coreOrBot, database) {
       }
       return res.status(500).json({ success: false, error: err.message })
     } finally {
+      if (sseKeepalive) {
+        clearInterval(sseKeepalive)
+        sseKeepalive = null
+      }
       if (heartbeat) {
         heartbeat.stop()
         heartbeat = null
