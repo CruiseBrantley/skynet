@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
 const axios = require('axios')
+const nodeHealth = require('./nodeHealth')
 const logger = require('../logger')
 
 const EMBEDDINGS_FILE = path.join(__dirname, '..', 'data', 'memory_embeddings.json')
@@ -119,6 +120,12 @@ class MemoryEmbeddings {
     for (const baseUrl of endpoints) {
       const cooldownUntil = this._endpointCooldownUntil.get(baseUrl) || 0
       if (now < cooldownUntil) continue
+      if (process.env.NODE_ENV !== 'test') {
+        try {
+          const u = new URL(baseUrl)
+          if (nodeHealth.isHostOnline(u.hostname, u.port || 11434) === false) continue
+        } catch (_) {}
+      }
       try {
         const res = await axios.post(
           `${baseUrl}/api/embed`,

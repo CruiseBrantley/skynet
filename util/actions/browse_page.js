@@ -362,7 +362,19 @@ async function executeStep (page, step, navTimeoutMs, budget = { waitRemainingMs
       const matchIndex = Number.isInteger(step.index) && step.index >= 0 ? step.index : 0
       if (!target) return { action, ok: false, error: 'Missing text' }
       const targetInfo = await page.evaluate((needle, nearNeedle, idx) => {
-        const candidates = Array.from(document.querySelectorAll('button, [role="option"], [role="button"], [role="menuitem"], a, label, input[type="submit"], input[type="button"], li, div[tabindex]'))
+        const queryAllDeep = (selector, root = document) => {
+          const out = Array.from(root.querySelectorAll(selector))
+          const walker = document.createTreeWalker(root, window.NodeFilter ? window.NodeFilter.SHOW_ELEMENT : 1)
+          let node = walker.nextNode()
+          while (node) {
+            if (node.shadowRoot) {
+              out.push(...queryAllDeep(selector, node.shadowRoot))
+            }
+            node = walker.nextNode()
+          }
+          return out
+        }
+        const candidates = queryAllDeep('button, [role="option"], [role="button"], [role="menuitem"], a, label, input[type="submit"], input[type="button"], li, div[tabindex]')
         const isVisible = (el) => {
           const rect = el.getBoundingClientRect()
           if (rect.width <= 0 || rect.height <= 0) return false
@@ -602,7 +614,15 @@ module.exports = {
     },
     screenshot: {
       type: 'boolean',
-      description: 'Capture a JPEG screenshot of the rendered viewport so your vision model can visually inspect charts, layouts, maps, or canvas content (default: false).'
+      description: 'Capture a JPEG screenshot of the rendered page (loads images/fonts) so your vision model can visually inspect charts, layouts, maps, or canvas content (default: false).'
+    },
+    send_screenshot: {
+      type: 'boolean',
+      description: 'Capture a screenshot AND upload it directly to the Discord channel so the user can see it (implies screenshot=true).'
+    },
+    full_page: {
+      type: 'boolean',
+      description: 'When screenshot=true, capture the full scrollable page instead of just the 1280x900 viewport (default: false).'
     },
     timeout_ms: {
       type: 'number',
@@ -613,6 +633,9 @@ module.exports = {
     const rawUrl = typeof params.url === 'string' ? params.url.trim() : ''
     const existingSessionId = typeof params.session_id === 'string' ? params.session_id.trim() : ''
     const keepOpen = Boolean(params.keep_open)
+    const wantScreenshot = Boolean(params.screenshot || params.send_screenshot)
+    const sendScreenshot = Boolean(params.send_screenshot)
+    const fullPageScreenshot = Boolean(params.full_page)
     const includeElements = params.include_elements !== undefined ? Boolean(params.include_elements) : keepOpen
     const dismissBanners = params.dismiss_banners !== undefined ? Boolean(params.dismiss_banners) : Boolean(rawUrl)
     const linksFilter = typeof params.links_matching === 'string' ? params.links_matching.trim().toLowerCase() : ''
@@ -665,7 +688,8 @@ module.exports = {
         page.on('request', (req) => {
           const type = req.resourceType()
           const reqUrl = (req.url() || '').toLowerCase()
-          if (type === 'image' || type === 'media' || type === 'font' || BLOCKED_TRACKER_PATTERNS.some(p => reqUrl.includes(p))) {
+          const blockVisualAssets = !wantScreenshot && (type === 'image' || type === 'font')
+          if (blockVisualAssets || type === 'media' || BLOCKED_TRACKER_PATTERNS.some(p => reqUrl.includes(p))) {
             req.abort().catch(() => {})
           } else {
             req.continue().catch(() => {})
@@ -780,7 +804,17 @@ module.exports = {
 
         let elements = null
         if (wantElements) {
-          const nodes = Array.from(document.querySelectorAll('button, input:not([type="hidden"]), select, textarea, [role="button"], [role="option"], a[href]'))
+          const queryAllDeep = (sel, r = document) => {
+            const out = Array.from(r.querySelectorAll(sel))
+            const walker = document.createTreeWalker(r, window.NodeFilter ? window.NodeFilter.SHOW_ELEMENT : 1)
+            let n = walker.nextNode()
+            while (n) {
+              if (n.shadowRoot) out.push(...queryAllDeep(sel, n.shadowRoot))
+              n = walker.nextNode()
+            }
+            return out
+          }
+          const nodes = queryAllDeep('button, input:not([type="hidden"]), select, textarea, [role="button"], [role="option"], a[href]')
           const prioritized = []
           const secondary = []
           for (const el of nodes) {
@@ -805,8 +839,11 @@ module.exports = {
         }
 
         let links = null
+        let productLinks = null
+        const PRODUCT_HREF_RE = /\/(?:dp|gp\/product|ip|p|product|products|site|itm|c\/product)\/[a-z0-9_-]{3,}/i
+        const anchors = Array.from(document.querySelectorAll('a[href]'))
+
         if (collectLinks) {
-          const anchors = Array.from(document.querySelectorAll('a[href]'))
           const mainLinks = []
           const otherLinks = []
           const seenHref = new Set()
@@ -825,9 +862,35 @@ module.exports = {
             }
           }
           links = [...mainLinks, ...otherLinks].slice(0, 40)
+        } else {
+          // Automatically surface up to 10 visible product links (+ card price if present) so shopping turns always get real verbatim URLs
+          const foundProducts = []
+          const seenProd = new Set()
+          for (const a of anchors) {
+            if (!isVisible(a)) continue
+            const href = a.href || ''
+            if (!href || !PRODUCT_HREF_RE.test(href)) continue
+            // Canonicalize Amazon /dp/ASIN links to avoid duplicate /ref=... links for the same item
+            const dpMatch = href.match(/https?:\/\/[^/]*amazon\.[^/]+\/(?:[^/]+\/)?dp\/([A-Z0-9]{10})/i)
+            const cleanHref = dpMatch ? `https://www.amazon.com/dp/${dpMatch[1].toUpperCase()}` : href.split('#')[0]
+            if (seenProd.has(cleanHref)) continue
+            const label = (a.innerText || a.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 110)
+            if (!label || label.length < 4) continue
+            seenProd.add(cleanHref)
+            const card = a.closest('[data-asin], [data-component-type="s-search-result"], article, li, [class*="product"], [class*="card"]')
+            const cardText = card ? (card.innerText || '') : ''
+            const priceMatch = cardText.match(/\$\d{1,5}(?:,\d{3})*(?:\.\d{2})?/)
+            foundProducts.push({
+              text: label,
+              ...(priceMatch ? { price: priceMatch[0] } : {}),
+              href: cleanHref
+            })
+            if (foundProducts.length >= 10) break
+          }
+          if (foundProducts.length > 0) productLinks = foundProducts
         }
 
-        return { text, elements, links }
+        return { text, elements, links, productLinks }
       }, params.extract_selector || null, includeElements, wantLinks, linksFilter)
 
       if (responseListener) {
@@ -842,20 +905,53 @@ module.exports = {
         } else {
           await closeSession(sessionId)
         }
+
+        // Do NOT attempt to bypass CAPTCHAs/anti-bot gates; instead, automatically gather
+        // public info about the same product/topic from unblocked sources via web_search.
+        let fallbackQuery = ''
+        let fallbackResults = null
+        try {
+          const webSearch = require('./web_search')
+          fallbackQuery = typeof webSearch.urlToSearchQuery === 'function'
+            ? webSearch.urlToSearchQuery(finalUrl || validatedUrl)
+            : ''
+          if (fallbackQuery && fallbackQuery.length >= 4 && !fallbackQuery.includes('example.com')) {
+            logger.info(`browse_page: Page blocked ("${antiBotMatch}"); gathering public fallback info via web_search for "${fallbackQuery}"`)
+            const wsOutput = await webSearch.execute(bot, channel, { query: fallbackQuery }, context)
+            if (typeof wsOutput === 'string' && wsOutput.length > 0) {
+              fallbackResults = wsOutput.slice(0, 5000)
+            }
+          }
+        } catch (_) {}
+
         return {
           success: false,
           blocked: true,
           url: finalUrl,
           title,
-          error: `Page is gated by a CAPTCHA or anti-bot challenge ("${antiBotMatch}") and cannot be scraped automatically.`,
+          error: `Page is gated by a CAPTCHA or anti-bot challenge ("${antiBotMatch}") and cannot be browsed directly.`,
+          ...(fallbackResults ? { fallback_query: fallbackQuery, fallback_search_results: fallbackResults } : {}),
           duration_ms: Date.now() - startTime
         }
       }
 
       let screenshotBase64 = null
-      if (params.screenshot && typeof page.screenshot === 'function') {
+      let screenshotUploaded = false
+      if (wantScreenshot && typeof page.screenshot === 'function') {
         try {
-          screenshotBase64 = await page.screenshot({ type: 'jpeg', quality: 75, encoding: 'base64' })
+          screenshotBase64 = await page.screenshot({
+            type: 'jpeg',
+            quality: fullPageScreenshot ? 70 : 75,
+            fullPage: fullPageScreenshot,
+            encoding: 'base64'
+          })
+          if (sendScreenshot && screenshotBase64 && channel && typeof channel.send === 'function') {
+            await channel.send({
+              files: [{ attachment: Buffer.from(screenshotBase64, 'base64'), name: 'screenshot.jpg' }]
+            }).then(() => { screenshotUploaded = true }).catch((upErr) => {
+              logger.warn(`browse_page: Failed to upload screenshot to channel: ${upErr.message}`)
+            })
+          }
         } catch (shotErr) {
           logger.warn(`browse_page: Screenshot failed: ${shotErr.message}`)
         }
@@ -898,9 +994,10 @@ module.exports = {
         text: trimmedText,
         ...(extracted.elements ? { interactive_elements: extracted.elements } : {}),
         ...(extracted.links ? { links: extracted.links } : {}),
+        ...(extracted.productLinks ? { product_links: extracted.productLinks } : {}),
         ...(capturedJson.length > 0 ? { captured_json: capturedJson } : {}),
         ...(discoveredApis.length > 0 ? { discovered_apis: discoveredApis } : {}),
-        ...(screenshotBase64 ? { screenshot_captured: true, _vision_images: [screenshotBase64] } : {}),
+        ...(screenshotBase64 ? { screenshot_captured: true, ...(screenshotUploaded ? { screenshot_sent_to_channel: true } : {}), _vision_images: [screenshotBase64] } : {}),
         duration_ms: Date.now() - startTime
       }
     } catch (err) {

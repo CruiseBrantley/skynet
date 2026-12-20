@@ -15,6 +15,9 @@ interface ChatContainerProps {
   user?: AuthUser | null;
   onQuickPrompt?: (text: string) => void;
   onAnswerPrompt?: (promptId: string, answer: string) => void;
+  speakingId?: string | null;
+  onSpeak?: (text: string, id: string) => void;
+  onStopSpeaking?: () => void;
 }
 
 const SUGGESTION_CARDS = [
@@ -53,7 +56,10 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   activePrompt = null,
   user = null,
   onQuickPrompt,
-  onAnswerPrompt
+  onAnswerPrompt,
+  speakingId = null,
+  onSpeak,
+  onStopSpeaking
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
@@ -112,9 +118,18 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
               )}
             </div>
           ) : (
-            messages.map((msg, idx) => (
-              <MessageBubble key={idx + "_" + (msg.timestamp || 0)} message={msg} />
-            ))
+            messages.map((msg, idx) => {
+              const msgId = String(idx);
+              return (
+                <MessageBubble
+                  key={idx + "_" + (msg.timestamp || 0)}
+                  message={msg}
+                  isSpeaking={speakingId === msgId}
+                  onSpeak={onSpeak ? () => onSpeak(msg.content, msgId) : undefined}
+                  onStopSpeaking={onStopSpeaking}
+                />
+              );
+            })
           )}
 
           {activePrompt && onAnswerPrompt && (

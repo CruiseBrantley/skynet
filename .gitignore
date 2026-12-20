@@ -99,3 +99,5 @@ config/steam_apps.json
 # Von services venv
 services/**/venv/
 services/von/venv/
+.venv/
+tts_engine/*.bin

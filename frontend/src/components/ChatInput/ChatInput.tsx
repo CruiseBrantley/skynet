@@ -6,6 +6,12 @@ interface ChatInputProps {
   onSend: (text: string, attachments?: ChatAttachment[]) => void;
   onStop?: () => void;
   disabled: boolean;
+  isListening?: boolean;
+  isTranscribing?: boolean;
+  micSupported?: boolean;
+  micError?: string | null;
+  voiceEnabled?: boolean;
+  onToggleMic?: (onTranscript: (text: string) => void) => void;
 }
 
 const MAX_ATTACHMENTS = 4;
@@ -34,7 +40,17 @@ function readFileAsAttachment(file: File): Promise<ChatAttachment | null> {
   });
 }
 
-export const ChatInput: React.FC<ChatInputProps> = ({ onSend, onStop, disabled }) => {
+export const ChatInput: React.FC<ChatInputProps> = ({
+  onSend,
+  onStop,
+  disabled,
+  isListening = false,
+  isTranscribing = false,
+  micSupported = false,
+  micError = null,
+  voiceEnabled = false,
+  onToggleMic
+}) => {
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -181,11 +197,44 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSend, onStop, disabled }
             onChange={handleChange}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder="Message Skynet or enter /command..."
+            placeholder={
+              isListening
+                ? "Listening... tap mic to finish"
+                : isTranscribing
+                  ? "Transcribing..."
+                  : "Message Skynet or enter /command..."
+            }
             rows={1}
-            disabled={disabled}
+            disabled={disabled || isTranscribing}
           />
           <div className={styles.actions}>
+            {onToggleMic && (
+              <button
+                type="button"
+                className={styles.micBtn + (isListening ? " " + styles.micListening : "")}
+                onClick={() =>
+                  onToggleMic((transcript) =>
+                    setText((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript))
+                  )
+                }
+                disabled={disabled || isTranscribing}
+                aria-label={isListening ? "Stop voice input" : "Start voice input"}
+                aria-pressed={isListening}
+                title={
+                  !micSupported
+                    ? "Voice dictation not supported in this browser"
+                    : isListening
+                      ? "Listening... tap to stop"
+                      : "Tap to dictate"
+                }
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="22" />
+                </svg>
+              </button>
+            )}
             {disabled && onStop && (
               <button
                 type="button"
@@ -207,7 +256,11 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSend, onStop, disabled }
         </div>
       </form>
       <p className={styles.hint}>
-        Attach or paste images &amp; files • Enter to send, Shift+Enter for newline.
+        {micError
+          ? micError
+          : voiceEnabled
+            ? "Voice Mode ON • Replies read aloud automatically • Tap mic to dictate"
+            : "Attach or paste images & files • Tap mic to dictate • Enter to send."}
       </p>
     </footer>
   );

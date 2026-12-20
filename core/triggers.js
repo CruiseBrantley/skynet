@@ -452,12 +452,13 @@ class TriggerEngine {
         }
       }
 
-      setTimeout(async () => {
+      const restartTimer = setTimeout(async () => {
         try {
           if (botClient?.destroy) await botClient.destroy()
         } catch (_) {}
-        process.exit(0)
+        if (process.env.NODE_ENV !== 'test') process.exit(0)
       }, 1000)
+      if (restartTimer.unref) restartTimer.unref()
       return
     }
 

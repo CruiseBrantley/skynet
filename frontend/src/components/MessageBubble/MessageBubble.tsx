@@ -6,6 +6,9 @@ import type { ChatMessage } from "../../types";
 
 interface MessageBubbleProps {
   message: ChatMessage;
+  isSpeaking?: boolean;
+  onSpeak?: () => void;
+  onStopSpeaking?: () => void;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -85,7 +88,12 @@ const CopyAction: React.FC<{ text: string; label: string; compact?: boolean }> =
   );
 };
 
-export const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
+export const MessageBubble: React.FC<MessageBubbleProps> = ({
+  message,
+  isSpeaking = false,
+  onSpeak,
+  onStopSpeaking
+}) => {
   const isUser = message.role === "user";
   const sourceBadge = message.source === "discord"
     ? "Discord"
@@ -174,6 +182,17 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
 
         <div className={styles.assistantFooter}>
           <CopyAction text={message.content} label="Copy Skynet response" compact />
+          {onSpeak && (
+            <button
+              type="button"
+              className={styles.copyBtn}
+              onClick={isSpeaking ? onStopSpeaking : onSpeak}
+              aria-label={isSpeaking ? "Stop reading response" : "Read response aloud"}
+              title={isSpeaking ? "Stop reading" : "Listen"}
+            >
+              <span>{isSpeaking ? "⏹ Stop" : "🔊 Listen"}</span>
+            </button>
+          )}
         </div>
       </div>
     </article>

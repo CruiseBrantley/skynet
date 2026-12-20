@@ -1,14 +1,18 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import styles from "./App.module.css";
 import { Header } from "./components/Header/Header";
 import { ChatContainer } from "./components/ChatContainer/ChatContainer";
 import { ChatInput } from "./components/ChatInput/ChatInput";
 import { useChat } from "./hooks/useChat";
+import { useVoice } from "./hooks/useVoice";
 import type { AuthUser, AuthProvider } from "./types";
 
 export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [providers, setProviders] = useState<AuthProvider[]>([]);
+  const [providers, setProviders] = useState<AuthProvider[]>([
+    { name: "discord", displayName: "Discord" },
+    { name: "twitch", displayName: "Twitch" }
+  ]);
 
   useEffect(() => {
     async function fetchAuth() {
@@ -18,7 +22,7 @@ export const App: React.FC = () => {
           fetch("/api/chat/auth/providers")
         ]);
         const meData = meRes.ok ? await meRes.json() : { authenticated: false };
-        const provData = provRes.ok ? await provRes.json() : { providers: [] };
+        const provData = provRes.ok ? await provRes.json() : null;
 
         if (meData.authenticated && meData.user) {
           setUser(meData.user);
@@ -26,7 +30,7 @@ export const App: React.FC = () => {
           setUser(null);
         }
 
-        if (Array.isArray(provData.providers)) {
+        if (provData && Array.isArray(provData.providers) && provData.providers.length > 0) {
           setProviders(provData.providers);
         }
       } catch (err) {
@@ -57,6 +61,31 @@ export const App: React.FC = () => {
     answerPrompt
   } = useChat(user);
 
+  const {
+    voiceEnabled,
+    toggleVoiceMode,
+    isListening,
+    isTranscribing,
+    micSupported,
+    micError,
+    toggleListening,
+    speakingId,
+    speak,
+    stopSpeaking
+  } = useVoice();
+
+  // Auto-read newly completed assistant replies when Voice Mode is enabled
+  const wasStreamingRef = useRef(false);
+  useEffect(() => {
+    if (wasStreamingRef.current && !isStreaming && voiceEnabled && messages.length > 0) {
+      const last = messages[messages.length - 1];
+      if (last && last.role === "assistant" && last.content) {
+        speak(last.content, String(messages.length - 1));
+      }
+    }
+    wasStreamingRef.current = isStreaming;
+  }, [isStreaming, voiceEnabled, messages, speak]);
+
   return (
     <div className={styles.appContainer}>
       <Header
@@ -64,6 +93,10 @@ export const App: React.FC = () => {
         providers={providers}
         onLogout={handleLogout}
         isStreaming={isStreaming}
+        voiceEnabled={voiceEnabled}
+        onToggleVoice={toggleVoiceMode}
+        isSpeaking={Boolean(speakingId)}
+        onStopSpeaking={stopSpeaking}
       />
       <ChatContainer
         messages={messages}
@@ -75,11 +108,20 @@ export const App: React.FC = () => {
         user={user}
         onQuickPrompt={sendMessage}
         onAnswerPrompt={answerPrompt}
+        speakingId={speakingId}
+        onSpeak={speak}
+        onStopSpeaking={stopSpeaking}
       />
       <ChatInput
         onSend={sendMessage}
         onStop={stopStreaming}
         disabled={isStreaming}
+        isListening={isListening}
+        isTranscribing={isTranscribing}
+        micSupported={micSupported}
+        micError={micError}
+        voiceEnabled={voiceEnabled}
+        onToggleMic={toggleListening}
       />
     </div>
   );

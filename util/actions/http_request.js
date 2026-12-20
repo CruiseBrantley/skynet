@@ -1,5 +1,21 @@
 const axios = require('axios')
 const logger = require('../../logger')
+const { validatePublicUrl } = require('./browse_page')
+
+function stripHtmlToText (html) {
+  return String(html || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
 
 module.exports = {
   name: 'http_request',
@@ -34,6 +50,15 @@ module.exports = {
     const rawUrl = params.url || params.uri || ''
     if (!rawUrl || typeof rawUrl !== 'string') {
       return { success: false, error: 'Parameter "url" is required and must be a valid URL string.' }
+    }
+
+    // SSRF protection: block private/local network URLs for non-owner callers
+    const isOwner = Boolean(context?.isOwner || context?.interaction?.isOwner || (process.env.OWNER_ID && context?.userId === process.env.OWNER_ID))
+    if (!isOwner) {
+      const check = validatePublicUrl(rawUrl)
+      if (!check.ok) {
+        return { success: false, error: check.error }
+      }
     }
 
     const method = (params.method || 'GET').toUpperCase()
@@ -73,6 +98,10 @@ module.exports = {
       const durationMs = Date.now() - startTime
       const isSuccess = response.status >= 200 && response.status < 400
       let responseData = response.data
+      const contentType = String(response.headers?.['content-type'] || '').toLowerCase()
+      if (typeof responseData === 'string' && contentType.includes('text/html')) {
+        responseData = stripHtmlToText(responseData)
+      }
       const MAX_RESPONSE_CHARS = 12000
       if (typeof responseData === 'string' && responseData.length > MAX_RESPONSE_CHARS) {
         responseData = responseData.slice(0, MAX_RESPONSE_CHARS) + '\n...(truncated)'

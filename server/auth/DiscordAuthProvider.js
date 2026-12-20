@@ -27,7 +27,7 @@ class DiscordAuthProvider extends BaseAuthProvider {
       state: state || 'skynet_auth',
       prompt: 'consent'
     })
-    return `https://discord.com/api/oauth2/authorize?${params.toString()}`
+    return `https://discord.com/oauth2/authorize?${params.toString()}`
   }
 
   async handleCallback (code, redirectUri) {

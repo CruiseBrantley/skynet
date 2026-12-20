@@ -12,6 +12,8 @@ TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 ARCHIVE_NAME="skynet_config_backup_$TIMESTAMP.tar.gz"
 REMOTE_TARGET="${SKYNET_BACKUP_REMOTE:-pi@192.168.50.60}"
 REMOTE_DIR="${SKYNET_BACKUP_REMOTE_DIR:-~/skynet-backups}"
+FALLBACK_REMOTE_TARGET="${SKYNET_BACKUP_FALLBACK_REMOTE:-cruis@192.168.50.100}"
+FALLBACK_REMOTE_DIR="${SKYNET_BACKUP_FALLBACK_DIR:-skynet-backups}"
 SSH_KEY="${SKYNET_BACKUP_SSH_KEY:-$HOME/.ssh/openclaw_id_ed25519}"
 LOCAL_RETENTION_DAYS="${SKYNET_BACKUP_LOCAL_DAYS:-14}"
 REMOTE_RETENTION_DAYS="${SKYNET_BACKUP_REMOTE_DAYS:-30}"
@@ -60,16 +62,31 @@ if [ $? -eq 0 ]; then
     # Prune local backups older than retention window
     find "$BACKUP_DIR" -name "skynet_config_backup_*.tar.gz" -type f -mtime +"$LOCAL_RETENTION_DAYS" -delete 2>/dev/null || true
 
-    # Mirror archive to Raspberry Pi over SSH
+    # Mirror archive to Raspberry Pi over SSH (with fallback to 3070 laptop if RPi is offline)
+    OFFBOX_SYNCED=0
     if [ -n "$REMOTE_TARGET" ] && [ -f "$SSH_KEY" ]; then
         echo "Syncing backup to $REMOTE_TARGET:$REMOTE_DIR ..."
-        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_TARGET" "mkdir -p $REMOTE_DIR" && \
-        scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$BACKUP_DIR/$ARCHIVE_NAME" "$REMOTE_TARGET:$REMOTE_DIR/" && \
-        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_TARGET" "find $REMOTE_DIR -name 'skynet_config_backup_*.tar.gz' -type f -mtime +$REMOTE_RETENTION_DAYS -delete"
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_TARGET" "mkdir -p $REMOTE_DIR" && \
+        scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$BACKUP_DIR/$ARCHIVE_NAME" "$REMOTE_TARGET:$REMOTE_DIR/" && \
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_TARGET" "find $REMOTE_DIR -name 'skynet_config_backup_*.tar.gz' -type f -mtime +$REMOTE_RETENTION_DAYS -delete"
         if [ $? -eq 0 ]; then
             echo "SUCCESS: Off-box backup mirrored to $REMOTE_TARGET:$REMOTE_DIR/$ARCHIVE_NAME"
+            OFFBOX_SYNCED=1
         else
-            echo "WARNING: Off-box SSH backup to $REMOTE_TARGET failed (local backup preserved)."
+            echo "WARNING: Off-box SSH backup to $REMOTE_TARGET failed; trying fallback..."
+        fi
+    fi
+
+    if [ "$OFFBOX_SYNCED" -eq 0 ] && [ -n "$FALLBACK_REMOTE_TARGET" ] && [ -f "$SSH_KEY" ]; then
+        echo "Syncing backup to fallback $FALLBACK_REMOTE_TARGET:$FALLBACK_REMOTE_DIR ..."
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$FALLBACK_REMOTE_TARGET" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path \\\"\$HOME\\\\$FALLBACK_REMOTE_DIR\\\" | Out-Null\"" && \
+        scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$BACKUP_DIR/$ARCHIVE_NAME" "$FALLBACK_REMOTE_TARGET:$FALLBACK_REMOTE_DIR/" && \
+        ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 "$FALLBACK_REMOTE_TARGET" "powershell -NoProfile -Command \"Get-ChildItem -Path \\\"\$HOME\\\\$FALLBACK_REMOTE_DIR\\\" -Filter 'skynet_config_backup_*.tar.gz' | Where-Object { \$_.LastWriteTime -lt (Get-Date).AddDays(-$REMOTE_RETENTION_DAYS) } | Remove-Item -Force\""
+        if [ $? -eq 0 ]; then
+            echo "SUCCESS: Off-box backup mirrored to fallback $FALLBACK_REMOTE_TARGET:$FALLBACK_REMOTE_DIR/$ARCHIVE_NAME"
+            OFFBOX_SYNCED=1
+        else
+            echo "WARNING: Off-box SSH backup to fallback $FALLBACK_REMOTE_TARGET also failed (local backup preserved)."
         fi
     fi
 

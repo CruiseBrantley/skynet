@@ -805,8 +805,10 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(result.success).toBe(true)
     expect(result.replyContent).toBe("Hello! How can I help you today?")
     expect(mockQuery).toHaveBeenCalledTimes(1)
-    // Always-on compact core tools on Step 0 (never stripped to []), streaming enabled, 0 pre/post System 1 calls
-    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
+    // Always-on compact core tools on Step 0 (never stripped to []), streaming enabled;
+    // short (<300 char) reply runs only the lightweight post-turn intermediate_intent check (no pre-turn routing)
+    expect(turnManager.system1Client.systemOne).toHaveBeenCalledTimes(1)
+    expect(Object.keys(turnManager.system1Client.systemOne.mock.calls[0][0].questions)).toEqual(["intermediate_intent"])
     expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "web_search")).toBe(true)
     expect(mockQuery.mock.calls[0][3]).toBe(streamToken)
   })
@@ -1042,8 +1044,9 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
 
     expect(result.success).toBe(true)
     expect(ollamaContext.isCodeTask).toBe(false)
-    // Zero System 1 calls on a clean conversational turn
-    expect(turnManager.system1Client.systemOne).not.toHaveBeenCalled()
+    // No pre-turn System 1 routing; short (<300 char) reply runs only the lightweight intermediate_intent check
+    expect(turnManager.system1Client.systemOne).toHaveBeenCalledTimes(1)
+    expect(Object.keys(turnManager.system1Client.systemOne.mock.calls[0][0].questions)).toEqual(["intermediate_intent"])
     expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "web_search")).toBe(true)
     expect(mockQuery.mock.calls[0][1].tools.some(t => t.function.name === "http_request")).toBe(true)
   })
@@ -1128,7 +1131,45 @@ describe("AgentTurnManager - First-Principles ReAct Engine", () => {
     expect(mockQuery).toHaveBeenCalledTimes(2)
     expect(res.replyContent).not.toContain("[Tool: web_search]")
     expect(res.replyContent).toContain("Coca-Cola")
-    expect(tm.system1Client.systemOne).not.toHaveBeenCalled()
+    // Step 1 leaked [Tool: ...] was caught deterministically without System 1; Step 2 short reply runs only intermediate_intent
+    expect(tm.system1Client.systemOne).toHaveBeenCalledTimes(1)
+    expect(Object.keys(tm.system1Client.systemOne.mock.calls[0][0].questions)).toEqual(["intermediate_intent"])
+  })
+
+  test("shortReplyIntentOnly catches unexecuted 'Let me...' promise, nudges once, and never calls System 1 on >=300 char replies", async () => {
+    const longAnswer = "Here is the complete historical price breakdown for the Vortex Crossfire HD spotting scope across retailers. ".repeat(4)
+    const mockQuery = jest.fn()
+      .mockResolvedValueOnce({
+        message: { content: "Let me generate the chart on the host directly." }
+      })
+      .mockResolvedValueOnce({
+        message: { content: longAnswer }
+      })
+
+    const tm = new AgentTurnManager({
+      botName: "Skynet",
+      queryOllamaWithContext: mockQuery,
+      system1Client: {
+        systemOne: jest.fn().mockResolvedValue({
+          answers: { intermediate_intent: { noul: 0.99 } }
+        })
+      }
+    })
+
+    const res = await tm.executeTurn({
+      interaction: { ...mockInteraction, streamToken: jest.fn() },
+      database: mockDatabase,
+      channelHistory: {
+        messages: [{ role: "user", content: "Chart the price over time" }]
+      },
+      ollamaContext: { tools: [{ type: "function", function: { name: "run_code" } }] }
+    })
+
+    expect(res.success).toBe(true)
+    expect(mockQuery).toHaveBeenCalledTimes(2)
+    expect(res.replyContent).toBe(longAnswer.trim())
+    // Called once for the 47-char "Let me..." promise, NOT called for the >=300 char final answer
+    expect(tm.system1Client.systemOne).toHaveBeenCalledTimes(1)
   })
 })
 

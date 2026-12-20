@@ -22,7 +22,7 @@ module.exports = {
     },
     code: {
       type: 'string',
-      description: 'The complete script source code to execute. Any files written to the current working directory (e.g. "chart.png", "results.csv") are automatically detected as output artifacts.'
+      description: 'The complete script source code to execute. Save any output charts/files to the current working directory using a relative filename (e.g. "chart.png", "results.csv" — NOT "/tmp/chart.png") so they are automatically detected and uploaded to the user.'
     },
     timeout_ms: {
       type: 'number',
@@ -57,7 +57,8 @@ module.exports = {
     try {
       fs.writeFileSync(scriptPath, code, 'utf8')
 
-      const bin = isJs ? process.execPath : 'python3'
+      const venvPython = path.join(__dirname, '../../.venv/bin/python3')
+      const bin = isJs ? process.execPath : (fs.existsSync(venvPython) ? venvPython : 'python3')
       const args = [scriptPath]
 
       let stdout = ''
@@ -71,8 +72,9 @@ module.exports = {
           maxBuffer: 2 * 1024 * 1024,
           env: {
             PATH: process.env.PATH,
-            HOME: workDir,
+            HOME: process.env.HOME || workDir,
             TMPDIR: workDir,
+            MPLCONFIGDIR: path.join(os.tmpdir(), 'skynet-mplconfig'),
             MPLBACKEND: 'Agg' // Headless matplotlib support
           }
         })
@@ -87,30 +89,71 @@ module.exports = {
         }
       }
 
-      // Detect any generated output files (excluding the script itself)
-      const createdFiles = fs.readdirSync(workDir)
-        .filter(f => f !== scriptName && !f.startsWith('.'))
-        .map(f => {
-          const full = path.join(workDir, f)
-          const stat = fs.statSync(full)
-          return stat.isFile() && stat.size <= MAX_ARTIFACT_BYTES ? { name: f, full, size: stat.size } : null
-        })
-        .filter(Boolean)
-        .slice(0, 4)
+      // Detect any generated output files recursively (up to depth 2, excluding the script itself)
+      const createdFiles = []
+      const scanDir = (dir, depth = 0) => {
+        if (depth > 2) return
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name.startsWith('.')) continue
+          if (depth === 0 && entry.name === scriptName) continue
+          const full = path.join(dir, entry.name)
+          if (entry.isDirectory()) {
+            scanDir(full, depth + 1)
+          } else if (entry.isFile()) {
+            const stat = fs.statSync(full)
+            if (stat.size > 0 && stat.size <= MAX_ARTIFACT_BYTES) {
+              createdFiles.push({ name: entry.name, full, size: stat.size })
+            }
+          }
+        }
+      }
+      scanDir(workDir)
+
+      // Fallback: if the script hardcoded a /tmp/... output path (e.g. plt.savefig('/tmp/chart.png')), rescue it
+      if (createdFiles.length === 0 && exitCode === 0) {
+        const tmpMatches = new Set([
+          ...(`${code}\n${stdout}`.match(/\/(?:private\/)?tmp\/[^\s'"`)]+\.(?:png|jpe?g|gif|webp|svg|csv|pdf)/gi) || [])
+        ])
+        for (const p of tmpMatches) {
+          try {
+            if (fs.existsSync(p)) {
+              const stat = fs.statSync(p)
+              if (stat.isFile() && stat.mtimeMs >= startTime - 1000 && stat.size > 0 && stat.size <= MAX_ARTIFACT_BYTES) {
+                createdFiles.push({ name: path.basename(p), full: p, size: stat.size, externalTmp: true })
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      const finalFiles = createdFiles.slice(0, 4)
 
       const uploadedArtifacts = []
-      if (sendArtifacts && createdFiles.length > 0 && channel && typeof channel.send === 'function') {
+      if (sendArtifacts && finalFiles.length > 0 && channel && typeof channel.send === 'function') {
         try {
           await channel.send({
-            files: createdFiles.map(f => ({ attachment: fs.readFileSync(f.full), name: f.name }))
+            files: finalFiles.map(f => ({ attachment: fs.readFileSync(f.full), name: f.name }))
           })
-          uploadedArtifacts.push(...createdFiles.map(f => f.name))
+          uploadedArtifacts.push(...finalFiles.map(f => f.name))
         } catch (uploadErr) {
           logger.warn(`run_code: Failed to upload artifacts to channel: ${uploadErr.message}`)
         }
       }
 
+      // Clean up any rescued /tmp files after upload
+      for (const f of finalFiles) {
+        if (f.externalTmp) {
+          try { fs.unlinkSync(f.full) } catch (_) {}
+        }
+      }
+
       const trim = (s) => (s.length > MAX_OUTPUT_CHARS ? s.slice(0, MAX_OUTPUT_CHARS) + '\n...(truncated)' : s)
+      const expectedPlot = /\b(?:savefig|imsave|write_image|to_csv)\s*\(/i.test(code)
+      const artifactWarning = (exitCode === 0 && expectedPlot && finalFiles.length === 0)
+        ? 'No output file was detected in the working directory. Save charts using a relative filename like plt.savefig("chart.png") in the current working directory so it can be uploaded to the user.'
+        : null
+
+      logger.info(`run_code (${isJs ? 'js' : 'python'}): exit=${exitCode}, artifacts=${finalFiles.map(f => f.name).join(',') || 'none'}, uploaded=${uploadedArtifacts.join(',') || 'none'} (${Date.now() - startTime}ms)`)
 
       return {
         success: exitCode === 0,
@@ -118,8 +161,9 @@ module.exports = {
         exit_code: exitCode,
         stdout: trim(stdout.trim()),
         ...(stderr.trim() ? { stderr: trim(stderr.trim()) } : {}),
-        ...(createdFiles.length > 0 ? { artifacts: createdFiles.map(f => ({ name: f.name, bytes: f.size })) } : {}),
+        ...(finalFiles.length > 0 ? { artifacts: finalFiles.map(f => ({ name: f.name, bytes: f.size })) } : {}),
         ...(uploadedArtifacts.length > 0 ? { uploaded_to_channel: uploadedArtifacts } : {}),
+        ...(artifactWarning ? { warning: artifactWarning } : {}),
         duration_ms: Date.now() - startTime
       }
     } finally {

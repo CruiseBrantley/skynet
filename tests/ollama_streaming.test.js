@@ -264,6 +264,6 @@ describe('Ollama Streaming Integration', () => {
     expect(result.message.content).toBe('Success from 3.6-flash')
     expect(axios.post).toHaveBeenCalledTimes(2)
     expect(axios.post.mock.calls[0][0]).toContain('gemini-3.8-flash')
-    expect(axios.post.mock.calls[1][0]).toContain('gemini-3.7-flash')
+    expect(axios.post.mock.calls[1][0]).toContain('gemini-4-helium')
   })
 })

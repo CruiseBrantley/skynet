@@ -89,7 +89,7 @@ describe('Agent Extended Tools Suite (Identified Gaps)', () => {
       axios.mockRejectedValueOnce(new Error('Network connection refused'))
 
       const result = await ActionExecutor.executeAction('http_request', {
-        url: 'https://unreachable.local'
+        url: 'https://unreachable.example.com'
       })
 
       expect(result.success).toBe(false)

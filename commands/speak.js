@@ -167,12 +167,9 @@ module.exports = {
         VoiceConnectionStatus
       } = getVoice()
 
-      // Step 1: Generate high quality local TTS with Piper
-      const piperPath = path.join(__dirname, '../tts_engine/piper_venv/bin/piper')
-      const ttsModel = process.env.TTS_MODEL
-      const modelPath = path.join(__dirname, '../tts_engine', ttsModel)
-
-      await exec(`echo "${speakMessage.replace(/"/g, '\\"')}" | "${piperPath}" --model "${modelPath}" --output_file "${tempWav}"`)
+      // Step 1: Generate high quality local TTS with Kokoro-82M (automatic Piper fallback)
+      const { synthesizeToWav } = require('../util/tts')
+      await synthesizeToWav(speakMessage, tempWav)
 
       // Step 2: Skip FFmpeg filtering, just copy to mp3 (or we can just stream wav)
       await exec(`/opt/homebrew/bin/ffmpeg -y -i "${tempWav}" -acodec libmp3lame "${tempMp3}"`)

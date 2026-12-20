@@ -23,6 +23,14 @@ function hasAnyChannelInFlight () {
   return inFlightChannels.size > 0
 }
 
+function getInFlightChannels () {
+  return Array.from(inFlightChannels)
+}
+
+function getInFlightCount () {
+  return inFlightChannels.size
+}
+
 function onChannelInFlight (listener) {
   if (typeof listener === 'function') {
     inFlightListeners.add(listener)
@@ -46,6 +54,8 @@ module.exports = {
   clearChannelInFlight,
   isChannelInFlight,
   hasAnyChannelInFlight,
+  getInFlightChannels,
+  getInFlightCount,
   onChannelInFlight,
   markStatusMessage,
   clearStatusMessage,

@@ -457,24 +457,36 @@ Example output:
     const isIndividual = !task.guildId || task.channelId === 'dm' || task.channelId === 'terminal' || (task.channelId && (task.channelId.startsWith('cli_') || task.channelId.startsWith('web_')))
     let deliveredAnywhere = false
 
-    // Record notification in conversationStore for individual/personal tasks so Web & CLI clients see it
-    if (isIndividual) {
+    const recordIndividualResult = (content) => {
+      if (!isIndividual || !content || typeof content !== 'string' || !content.trim()) return
       const isOwner = task.userId === process.env.OWNER_ID
       const profileId = conversationStore.resolveProfileId(task.userId, isOwner)
-      const alertContent = classified.params?.content || classified.params?.message || `⏰ Scheduled Alert: ${task.description}`
       try {
         conversationStore.appendMessage(profileId, {
           role: 'assistant',
-          content: alertContent,
+          content: content.trim(),
           author: 'Skynet',
           source: 'scheduler',
           timestamp: Date.now()
         })
-        logger.info(`ActionExecutor: Appended task alert ${task.id} to conversation store for profile "${profileId}"`)
+        logger.info(`ActionExecutor: Appended task result ${task.id} to conversation store for profile "${profileId}"`)
         deliveredAnywhere = true
       } catch (storeErr) {
-        logger.warn(`ActionExecutor: Failed to record task alert in conversationStore: ${storeErr.message}`)
+        logger.warn(`ActionExecutor: Failed to record task result in conversationStore: ${storeErr.message}`)
       }
+    }
+
+    const extractDeliverableOutput = (actionResult) => {
+      if (typeof actionResult === 'string' && actionResult.trim()) return actionResult.trim()
+      if (actionResult && typeof actionResult === 'object') {
+        const text = actionResult.report || actionResult.summary || actionResult.output || actionResult.message
+        if (typeof text === 'string' && text.trim()) return text.trim()
+      }
+      // Only fall back to explicit reminder text for send_message — never dump raw internal task.description prompts
+      if (classified.action === 'send_message') {
+        return classified.params?.content || classified.params?.message || null
+      }
+      return null
     }
 
     const channel = await this.resolveChannel(bot, task, classified.override_channel_id)
@@ -484,7 +496,7 @@ Example output:
           task.userId === process.env.OWNER_ID ||
           task.createdBy?.toLowerCase() === 'sirian'
         )
-        await action.execute(bot, channel, classified.params || {}, {
+        const actionResult = await action.execute(bot, channel, classified.params || {}, {
           isScheduled: true,
           isInteractive: false,
           taskId: task.id,
@@ -495,6 +507,7 @@ Example output:
           guildId: task.guildId,
           channelId: channel.id || task.channelId
         })
+        recordIndividualResult(extractDeliverableOutput(actionResult))
         logger.info(`ActionExecutor: Successfully executed "${classified.action}" for task ${task.id} in channel ${channel.id || 'DM'}`)
         return true
       } catch (err) {
@@ -502,6 +515,10 @@ Example output:
         return deliveredAnywhere
       }
     } else {
+      // If no Discord channel is available, still record explicit send_message reminders for Web/CLI clients
+      if (classified.action === 'send_message') {
+        recordIndividualResult(classified.params?.content || classified.params?.message || null)
+      }
       if (bot && bot.users && task.userId) {
         logger.warn(`ActionExecutor: Could not resolve target channel for task ${task.id}. Attempting DM fallthrough...`)
         const user = await bot.users.fetch(task.userId).catch(() => null)

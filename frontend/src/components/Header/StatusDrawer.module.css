@@ -1,0 +1,202 @@
+.drawer {
+  width: 100%;
+  background: #18191b;
+  border-bottom: 1px solid var(--border-strong);
+  padding: 0.85rem 1.25rem 1rem;
+  z-index: 19;
+  max-height: 60dvh;
+  overflow-y: auto;
+}
+
+.drawerInner {
+  max-width: 1080px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.drawerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.drawerTitleRow {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.drawerTitle {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.metaText {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.drawerActions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.smallBtn {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 0.24rem 0.65rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.smallBtn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 0.7rem;
+}
+
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 0.75rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.sectionTitle {
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.subHeading {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  margin-top: 0.35rem;
+}
+
+.list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+
+.nodeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.nodeName {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text-bright);
+  min-width: 0;
+}
+
+.nodeModel {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+}
+
+.voiceRow {
+  margin-top: 0.25rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.85rem;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.taskRow {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+}
+
+.taskTop {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.taskSub {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  padding-left: 0.9rem;
+}
+
+.dim {
+  font-size: 0.73rem;
+  color: var(--text-dim);
+}
+
+.emptyText {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dotGreen {
+  background: #57f287;
+}
+
+.dotRed {
+  background: #f28b82;
+}
+
+.dotBlue {
+  background: #8ab4f8;
+  animation: pulseDot 1.4s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 0.4; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+@media (max-width: 640px) {
+  .drawer {
+    padding: 0.7rem 0.75rem 0.85rem;
+  }
+
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}

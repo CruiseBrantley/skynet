@@ -53,7 +53,7 @@ class DiscordResponder {
         return
       }
 
-      if (sharedState.primaryResponseUsed) {
+      if (sharedState.primaryResponseUsed || sharedState.visualActionExecuted) {
         let originalEmbeds = []
         if (sharedState.primaryContent && typeof sharedState.primaryContent !== 'string') {
           originalEmbeds = sharedState.primaryContent.embeds || []

@@ -1,4 +1,5 @@
 const logger = require('../../logger')
+const bgRegistry = require('../backgroundTaskRegistry')
 
 const MAX_CONCURRENT_BG_TASKS = 3
 const activeTasks = new Map() // taskId -> { label, startedAt }
@@ -55,6 +56,7 @@ module.exports = {
     const taskId = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
 
     activeTasks.set(taskId, { label, startedAt: Date.now() })
+    bgRegistry.registerTask({ id: taskId, type: 'background', label, progress: 'Running autonomous turn...' })
     logger.info(`run_background_task: Spawning [${taskId}] "${label}" (maxSteps=${maxSteps})`)
 
     const isOwner = Boolean(context?.isOwner || context?.interaction?.isOwner || context?.userId === process.env.OWNER_ID)
@@ -122,8 +124,10 @@ module.exports = {
         }
 
         logger.info(`run_background_task: Completed [${taskId}] "${label}"`)
+        bgRegistry.completeTask(taskId, { status: 'done', summary: reportBody.slice(0, 100) })
       } catch (err) {
         logger.error(`run_background_task: Failed [${taskId}] "${label}": ${err.message}`)
+        bgRegistry.completeTask(taskId, { status: 'failed', summary: err.message })
         const errMsg = `⚠️ **Background Task Failed — ${label}**\n${err.message}`
         if (channel && typeof channel.send === 'function') {
           await channel.send(errMsg).catch(() => {})

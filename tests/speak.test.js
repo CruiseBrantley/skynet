@@ -4,11 +4,15 @@ jest.mock('fs')
 jest.mock('child_process', () => ({
   exec: jest.fn((cmd, cb) => cb(null, { stdout: '', stderr: '' }))
 }))
+jest.mock('../util/tts', () => ({
+  synthesizeToWav: jest.fn().mockResolvedValue({ engine: 'kokoro', voice: 'bm_george' })
+}))
 jest.mock('../util/MusicManager', () => ({
   getQueue: jest.fn().mockReturnValue(null)
 }))
 
-const { getVoiceConnection, joinVoiceChannel, createAudioPlayer, createAudioResource, VoiceConnectionStatus } = require('@discordjs/voice')
+const { getVoiceConnection, joinVoiceChannel, createAudioPlayer, VoiceConnectionStatus } = require('@discordjs/voice')
+const { synthesizeToWav } = require('../util/tts')
 const speak = require('../commands/speak')
 const logger = require('../logger')
 const fs = require('fs')
@@ -82,8 +86,7 @@ describe('speak command', () => {
 
     expect(mockInteraction.deferReply).toHaveBeenCalled()
     expect(mockInteraction.deleteReply).toHaveBeenCalled()
-    const { exec } = require('child_process')
-    expect(exec).toHaveBeenCalled()
+    expect(synthesizeToWav).toHaveBeenCalledWith('Hello there', expect.any(String))
 
     expect(joinVoiceChannel).toHaveBeenCalledWith({
       channelId: 'channel-123',
@@ -115,8 +118,7 @@ describe('speak command', () => {
 
     await speak.execute(mockInteraction)
 
-    const { exec } = require('child_process')
-    expect(exec.mock.calls[0][0]).toContain('Hello John')
+    expect(synthesizeToWav).toHaveBeenCalledWith(expect.stringContaining('Hello John'), expect.any(String))
   })
 
   test('error handling unpauses music queue if active', async () => {
@@ -124,8 +126,7 @@ describe('speak command', () => {
     const MusicManager = require('../util/MusicManager')
     MusicManager.getQueue.mockReturnValueOnce(musicQueueMock)
 
-    const { exec } = require('child_process')
-    exec.mockImplementationOnce((cmd, cb) => cb(new Error('Piper Failed')))
+    synthesizeToWav.mockRejectedValueOnce(new Error('TTS Failed'))
 
     await speak.execute(mockInteraction)
     await new Promise(r => setTimeout(r, 10))

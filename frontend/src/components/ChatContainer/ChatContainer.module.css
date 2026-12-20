@@ -142,10 +142,24 @@
 
 @media (max-width: 560px) {
   .container {
-    padding: 1rem 0.85rem 1.75rem;
+    padding: 0.85rem 0.7rem 1.5rem;
   }
 
   .messagesList {
-    gap: 1.25rem;
+    gap: 1.15rem;
+  }
+
+  .emptyState {
+    justify-content: flex-start;
+    padding: 1rem 0 2rem;
+  }
+
+  .suggestionsGrid {
+    grid-template-columns: 1fr;
+    gap: 0.6rem;
+  }
+
+  .suggestionCard {
+    padding: 0.8rem 0.9rem;
   }
 }

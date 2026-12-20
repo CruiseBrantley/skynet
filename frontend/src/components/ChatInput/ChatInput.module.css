@@ -117,6 +117,7 @@
 
 .input {
   flex: 1;
+  min-width: 0;
   width: 100%;
   background: transparent;
   color: var(--text-bright);
@@ -193,6 +194,44 @@
   background: rgba(242, 139, 130, 0.24);
 }
 
+.micBtn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.micBtn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-bright);
+  border-color: var(--border-strong);
+}
+
+.micBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.micListening {
+  background: rgba(242, 139, 130, 0.2);
+  color: #f28b82;
+  border-color: rgba(242, 139, 130, 0.55);
+  animation: micPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes micPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(242, 139, 130, 0.35); }
+  50% { box-shadow: 0 0 0 6px rgba(242, 139, 130, 0); }
+}
+
 .hint {
   max-width: var(--chat-max-width);
   margin: 0.45rem auto 0;
@@ -203,11 +242,34 @@
 
 @media (max-width: 560px) {
   .footer {
-    padding-inline: 0.75rem;
+    padding: 0.45rem 0.65rem max(0.75rem, env(safe-area-inset-bottom));
   }
 
   .composerPill {
-    padding: 0.5rem 0.55rem 0.5rem 1rem;
+    padding: 0.42rem 0.48rem 0.42rem 0.55rem;
+    border-radius: 24px;
+  }
+
+  .inputRow {
+    gap: 0.38rem;
+  }
+
+  .input {
+    font-size: 16px;
+    padding: 0.4rem 0.15rem;
+  }
+
+  .attachBtn,
+  .micBtn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .sendBtn,
+  .stopBtn {
+    padding: 0.45rem 0.85rem;
+    min-block-size: 34px;
+    font-size: 0.84rem;
   }
 
   .hint {

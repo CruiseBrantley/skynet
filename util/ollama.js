@@ -1,12 +1,18 @@
 const net = require('net')
 const axios = require('axios')
 const logger = require('../logger')
+const nodeHealth = require('./nodeHealth')
 const { areGameServersActive } = require('./gameServerDetector')
 
 /**
  * Perform a quick TCP connection check.
  */
 function checkPortOpen (host, port, timeout = 1000) {
+  if (process.env.NODE_ENV !== 'test') {
+    const cached = nodeHealth.isHostOnline(host, port)
+    if (cached === false) return Promise.resolve(false)
+  }
+
   return new Promise((resolve) => {
     const socket = new net.Socket()
     socket.unref() // Don't keep the process alive for this check
@@ -18,6 +24,7 @@ function checkPortOpen (host, port, timeout = 1000) {
 
     const onError = () => {
       cleanup()
+      if (process.env.NODE_ENV !== 'test') nodeHealth.markHostStatus(host, port, false)
       resolve(false)
     }
 
@@ -27,6 +34,7 @@ function checkPortOpen (host, port, timeout = 1000) {
 
     socket.connect(port, host, () => {
       cleanup()
+      if (process.env.NODE_ENV !== 'test') nodeHealth.markHostStatus(host, port, true)
       resolve(true)
     })
   })
@@ -485,8 +493,8 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       throw new Error('All fallback tiers (Remote PC, Gemini API) are unreachable.')
     }
 
-    const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
-    const candidateModels = [primaryModel, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-flash-latest', 'gemini-flash-lite-latest'].filter((v, i, a) => a.indexOf(v) === i)
+    const primaryModel = process.env.GEMINI_MODEL || 'gemini-4-helium'
+    const candidateModels = [primaryModel, 'gemini-4-helium', 'gemini-4-hydrogen', 'gemini-flash-latest', 'gemini-flash-lite-latest'].filter((v, i, a) => a.indexOf(v) === i)
     const geminiTtftMs = parseInt(process.env.GEMINI_TTFT_MS, 10) || 15000
     const geminiInactivityMs = parseInt(process.env.GEMINI_INACTIVITY_MS, 10) || 12000
 
@@ -653,7 +661,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
     const secondaryPort = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
     const secondaryUrl = `http://${secondaryHost}:${secondaryPort}${endpoint}`
     const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL || 'qwen3.5:9b'
-    const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 24576
+    const secondaryMaxCtx = parseInt(process.env.OLLAMA_SECONDARY_NUM_CTX, 10) || 16384
     const ollamaTtftMs = parseInt(process.env.OLLAMA_TTFT_MS, 10) || 60000
     const ollamaInactivityMs = parseInt(process.env.OLLAMA_INACTIVITY_MS, 10) || 15000
     const timeoutMs = 180000
@@ -724,7 +732,12 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         inactivityMs: ollamaInactivityMs,
         abortController
       })
-      if (data && data.message && typeof data.message.content === 'string' && data.message.content.trim().length > 0) {
+      if (
+        data && data.message && (
+          (typeof data.message.content === 'string' && data.message.content.trim().length > 0) ||
+          (Array.isArray(data.message.tool_calls) && data.message.tool_calls.length > 0)
+        )
+      ) {
         return data
       }
       if (data?.message?.thinking && typeof data.message.thinking === 'string' && data.message.thinking.trim().length > 0) {
@@ -767,6 +780,18 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
    * Cascades from Primary Remote PC to Secondary Remote PC (if game servers inactive) before Gemini.
    */
   async function fallbackFromPrimary (endpoint, payload, onToken, options, failureReason) {
+    // Do not cascade deterministic context-length 400s to smaller-context local nodes (.100 / Mac Mini),
+    // which are guaranteed to fail and would evict nimble:latest from Mac Mini VRAM.
+    const isContextOverflow = /context length|prompt is longer/i.test(String(failureReason || ''))
+    if (isContextOverflow) {
+      if (options.allowCloudFallback === false) {
+        logger.warn(`Primary Ollama rejected prompt due to context length (${failureReason}) and cloud fallback is disabled. Skipping smaller-context local fallbacks.`)
+        throw new Error(`Primary Ollama context-length error: ${failureReason}`)
+      }
+      logger.warn(`Primary Ollama rejected prompt due to context length (${failureReason}). Routing directly to Level 2 (Gemini).`)
+      return queryOllama(endpoint, payload, 2, onToken, { ...options, hasTriedSecondary: true })
+    }
+
     const secondaryHost = process.env.OLLAMA_SECONDARY_HOST
     const secondaryPort = parseInt(process.env.OLLAMA_SECONDARY_PORT, 10) || 11434
     const secondaryModel = process.env.OLLAMA_SECONDARY_MODEL
@@ -1015,7 +1040,7 @@ async function queryOllamaWithContext (messages, options, botName = 'Skynet', on
 
   const tokenCallback = onToken || options.onToken || options.streamToken || null
   const remoteModel = process.env.OLLAMA_REMOTE_MODEL
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
+  const geminiModel = process.env.GEMINI_MODEL || 'gemini-4-helium'
   const currentModel = (isBackup || !remoteModel) ? geminiModel : remoteModel
 
   // Qwen & Gemma 4 Family Enhancements:
@@ -1203,7 +1228,7 @@ async function getActiveModelCapabilities () {
   }
 
   // Backup Tier: Gemini API (when remote is offline)
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
+  const geminiModel = process.env.GEMINI_MODEL || 'gemini-4-helium'
   return {
     tier: 'gemini_cloud',
     modelName: geminiModel,

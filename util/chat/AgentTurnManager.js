@@ -23,10 +23,11 @@ const SENSITIVE_ACTIONS = new Set([
 ])
 
 class AgentTurnManager {
-  constructor ({ botName = 'Skynet', queryOllamaWithContext = null, system1Client = null } = {}) {
+  constructor ({ botName = 'Skynet', queryOllamaWithContext = null, system1Client = null, verifyDraftUrls = null } = {}) {
     this.botName = botName || process.env.BOT_NAME || 'Skynet'
     this.queryOllamaWithContext = queryOllamaWithContext
     this.system1Client = system1Client || (process.env.NODE_ENV !== 'test' && gatekeeper && gatekeeper.client ? gatekeeper.client : null)
+    this.verifyDraftUrls = verifyDraftUrls
   }
 
   /**
@@ -34,7 +35,7 @@ class AgentTurnManager {
    * Uses clear protocol short-circuits, fast System 1 model-driven evaluation,
    * and falls back to LLM coordinator reflection when needed.
    */
-  async evaluatePendingWork ({ ollamaContext, executedTools = [], assistantText = '', channelHistory, visualActionExecuted = false }) {
+  async evaluatePendingWork ({ ollamaContext, executedTools = [], assistantText = '', channelHistory, visualActionExecuted = false, shortReplyIntentOnly = false }) {
     const trimmed = (assistantText || '').trim()
 
     // Deterministic protocol check: Leaked raw JSON/XML tool tags are NEVER a sufficient final response
@@ -121,15 +122,15 @@ class AgentTurnManager {
         const s1Questions = {
           intermediate_intent: {
             type: 'noul',
-            instructions: 'Does the assistant reply express intermediate intent or a promise to do work, check, inspect, or look something up instead of delivering the completed answer?',
+            instructions: 'Does the assistant reply express intermediate intent or a promise to do work, check, inspect, or look something up right now instead of delivering the completed answer?',
             criteria: {
-              true: 'The reply promises future work or says it will check/search/inspect something (e.g. "Let me check", "I will find", "Hold on while I look into this").',
-              false: 'The reply is a finished answer, polite closing, direct question, or explanation.'
+              true: 'The reply promises immediate future work or says it is about to check/search/inspect/generate something without delivering it (e.g. "Let me check", "I will generate the chart now", "Hold on while I look into this").',
+              false: 'The reply is a finished answer, polite closing, offer for optional follow-up (e.g. "Let me know if you want..."), direct question, or explanation.'
             }
           }
         }
 
-        if (executedTools.length === 0) {
+        if (executedTools.length === 0 && !shortReplyIntentOnly) {
           s1Questions.raw_or_simulated_tool_output = {
             type: 'noul',
             instructions: 'Given that TOOLS EXECUTED is None, did the assistant falsely claim it already performed an external tool action (such as searching the web, checking live prices/weather, reading/writing files, or updating a calendar/list) or output simulated tool/log blocks?',
@@ -140,14 +141,14 @@ class AgentTurnManager {
           }
         }
 
-        const s1Res = await this.system1Client.systemOne({ state: s1State, questions: s1Questions, timeout: 15000 })
+        const s1Res = await this.system1Client.systemOne({ state: s1State, questions: s1Questions, timeout: shortReplyIntentOnly ? 8000 : 15000 })
         const intermediateIntentProb = s1Res?.answers?.intermediate_intent?.noul
         const rawOrSimulatedProb = s1Res?.answers?.raw_or_simulated_tool_output?.noul
 
         if (typeof intermediateIntentProb === 'number') {
           logger.info(`AgentTurnManager: System 1 evaluation: intermediate_intent=${intermediateIntentProb.toFixed(3)}${typeof rawOrSimulatedProb === 'number' ? `, raw_or_simulated=${rawOrSimulatedProb.toFixed(3)}` : ''}`)
 
-          if (executedTools.length === 0 && typeof rawOrSimulatedProb === 'number' && rawOrSimulatedProb >= 0.70) {
+          if (!shortReplyIntentOnly && executedTools.length === 0 && typeof rawOrSimulatedProb === 'number' && rawOrSimulatedProb >= 0.70) {
             logger.warn(`AgentTurnManager: System 1 detected hallucinated/simulated tool action with no tools executed (raw_or_simulated=${rawOrSimulatedProb.toFixed(3)} >= 0.70)`)
             return {
               isPending: true,
@@ -158,7 +159,8 @@ class AgentTurnManager {
             }
           }
 
-          if (intermediateIntentProb >= 0.70) {
+          const intentThreshold = shortReplyIntentOnly ? 0.80 : 0.70
+          if (intermediateIntentProb >= intentThreshold) {
             return {
               isPending: true,
               isSufficient: false,
@@ -175,6 +177,15 @@ class AgentTurnManager {
         }
       } catch (s1Err) {
         logger.warn(`AgentTurnManager: System 1 evaluation bypassed or unavailable: ${s1Err.message}`)
+      }
+    }
+
+    // For short-reply intent checks, fail open if System 1 is unavailable rather than invoking a slow LLM coordinator.
+    if (shortReplyIntentOnly) {
+      return {
+        isPending: false,
+        isSufficient: true,
+        reason: 'System 1 unavailable for short-reply intent check; failing open'
       }
     }
 
@@ -660,7 +671,16 @@ class AgentTurnManager {
         durationMs: Date.now() - startEpoch
       }).catch(() => {})
 
-      const outputStr = typeof result.output === 'string' ? result.output : JSON.stringify(result.output)
+      let rawActionOutput = result.output
+      let visionImages = null
+      if (rawActionOutput && typeof rawActionOutput === 'object' && Array.isArray(rawActionOutput._vision_images)) {
+        visionImages = rawActionOutput._vision_images
+        const { _vision_images: _omit, ...cleanObj } = rawActionOutput
+        rawActionOutput = cleanObj
+      } else if (Array.isArray(result._vision_images)) {
+        visionImages = result._vision_images
+      }
+      const outputStr = typeof rawActionOutput === 'string' ? rawActionOutput : JSON.stringify(rawActionOutput)
 
       if (!result.success && !ActionExecutor.isBuiltInAction?.(rawCmdName)) {
         const actionObj = ActionExecutor._actions?.[rawCmdName]
@@ -681,6 +701,7 @@ class AgentTurnManager {
       return {
         success: result.success,
         output: result.success ? (outputStr || 'Action executed successfully.') : `Action failed: ${result.error || outputStr || 'Unknown error'}`,
+        ...(visionImages && visionImages.length > 0 ? { images: visionImages } : {}),
         error: result.error
       }
     } else {
@@ -759,6 +780,7 @@ class AgentTurnManager {
     let lastToolSignature = ''
     let consecutiveSameToolCount = 0
     let pendingPromptCount = 0
+    let urlVerifyCount = 0
     let finalReplyContent = ''
 
     // Determine authorization scope for tool catalog and native tools schema
@@ -792,7 +814,7 @@ class AgentTurnManager {
     // Always-on compact core toolset for Step 0 (KV-cache friendly, eliminates pre-turn chat/tools misrouting).
     // Less common admin/workflow/host/code tools are unlocked on demand by category via `load_tools`.
     const CORE_TOOL_NAMES = new Set([
-      'web_search', 'http_request', 'browse_page', 'recall', 'remember', 'forget', 'ask_user',
+      'web_search', 'http_request', 'browse_page', 'deep_research', 'recall', 'remember', 'forget', 'ask_user',
       'music', 'google_calendar', 'fetch_messages', 'send_gif',
       'add_reaction', 'send_poll', 'get_twitch_status', 'animelist', 'speak'
     ])
@@ -804,7 +826,7 @@ class AgentTurnManager {
       ]),
       scheduling: new Set([
         'schedule_task', 'list_tasks', 'update_task', 'cancel_task',
-        'manage_workflows', 'manage_triggers', 'run_background_task'
+        'manage_workflows', 'manage_triggers', 'run_background_task', 'spawn_subagents'
       ]),
       discord: new Set([
         'send_message', 'send_embed', 'send_file', 'send_thread',
@@ -912,6 +934,12 @@ class AgentTurnManager {
             .trim()
         }
 
+        // Intentional silent completion after a visual action (e.g. add_reaction alone)
+        if (sharedState.visualActionExecuted && candidateReply && /^(?:\[?(?:SILENT|NOOP|NONE)\]?\.?)$/i.test(candidateReply)) {
+          logger.info(`AgentTurnManager: Step ${step + 1} elected intentional silent completion ("${candidateReply}") after visual action.`)
+          candidateReply = ''
+        }
+
         // If tools executed without a visual action, but model stopped with empty text, trigger dedicated synthesis
         if (executedTools.length > 0 && !sharedState.visualActionExecuted && !candidateReply) {
           logger.info(`AgentTurnManager: Step ${step + 1} concluded tool execution. Entering dedicated synthesis phase.`)
@@ -937,20 +965,78 @@ class AgentTurnManager {
 
         finalReplyContent = candidateReply
 
+        // Grounded URL Verification: detect hallucinated/broken (404/410/DNS) URLs not returned by any tool
+        const urlVerifierFn = this.verifyDraftUrls || (process.env.NODE_ENV !== 'test' ? require('./urlVerifier').verifyDraftUrls : null)
+        if (!isProactive && finalReplyContent && typeof urlVerifierFn === 'function') {
+          try {
+            const urlCheck = await urlVerifierFn(finalReplyContent, channelHistory.messages)
+            if (urlCheck.broken.length > 0) {
+              const brokenList = urlCheck.broken.map(b => `- ${b.url} (${b.reason})`).join('\n')
+              if (urlVerifyCount < 2 && step < maxSteps - 1) {
+                urlVerifyCount++
+                logger.warn(`AgentTurnManager: Step ${step + 1} draft contained ${urlCheck.broken.length} broken ungrounded URL(s). Requesting verified links (url retry #${urlVerifyCount}).`)
+                channelHistory.messages.push({ role: 'assistant', content: finalReplyContent })
+                channelHistory.messages.push({
+                  role: 'user',
+                  content: `[SYSTEM URL VERIFICATION: Your previous draft contained broken/unverified URL(s) that were NOT returned by any tool and failed live verification:\n${brokenList}\nNEVER fabricate URLs, product slugs, or Amazon ASINs from memory. Use web_search or browse_page to find real verified product URLs (and copy them verbatim), or remove the broken link(s) from your reply.]`
+                })
+                continue
+              } else {
+                // Retries exhausted: scrub confirmed broken URLs cleanly (including markdown links) so the user never receives a dead link
+                const { scrubBrokenUrls } = require('./urlVerifier')
+                finalReplyContent = scrubBrokenUrls(finalReplyContent, urlCheck.broken)
+              }
+            }
+
+            // Price-to-link validation: ensure quoted prices next to product links match the linked page,
+            // AND ensure web-researched shopping/deal replies actually include verified links.
+            if (urlVerifyCount < 2 && step < maxSteps - 1 && !this.verifyDraftUrls) {
+              const { verifyPriceMatchesLinks, isMissingProductLinks } = require('./urlVerifier')
+              if (isMissingProductLinks(finalReplyContent, executedTools)) {
+                urlVerifyCount++
+                logger.warn(`AgentTurnManager: Step ${step + 1} shopping/price draft omitted all links. Requesting verified links (url retry #${urlVerifyCount}).`)
+                channelHistory.messages.push({ role: 'assistant', content: finalReplyContent })
+                channelHistory.messages.push({
+                  role: 'user',
+                  content: '[SYSTEM LINK VERIFICATION: You quoted product prices/deals from web research, but included ZERO links in your reply. Include the verified verbatim URL from your tool results (or call web_search / browse_page to fetch the exact product link) next to each deal you recommend, ensuring each quoted price matches its linked page.]'
+                })
+                continue
+              }
+
+              const priceCheck = await verifyPriceMatchesLinks(finalReplyContent, channelHistory.messages)
+              if (priceCheck.mismatches.length > 0) {
+                urlVerifyCount++
+                const mismatchList = priceCheck.mismatches.map(m => `- ${m.url}: ${m.reason}`).join('\n')
+                logger.warn(`AgentTurnManager: Step ${step + 1} draft had ${priceCheck.mismatches.length} price-to-link mismatch(es). Requesting verification (url retry #${urlVerifyCount}).`)
+                channelHistory.messages.push({ role: 'assistant', content: finalReplyContent })
+                channelHistory.messages.push({
+                  role: 'user',
+                  content: `[SYSTEM PRICE VERIFICATION: The quoted price(s) did not match the linked product page(s):\n${mismatchList}\nVerify the actual current price on the linked page (using browse_page if needed) or update the price/link so they match exactly before replying.]`
+                })
+                continue
+              }
+            }
+          } catch (urlErr) {
+            logger.warn(`AgentTurnManager: URL verification skipped: ${urlErr.message}`)
+          }
+        }
+
         let pendingEval = { isPending: false }
         const looksLikeLeakedToolSyntax = Boolean(
           finalReplyContent &&
           /\[\s*(?:Tool|Action|TOOL OBSERVATION|SYSTEM)\b|<<<|<tool_call\b|```json\s*\{\s*"(?:action|tool|name|success)"|^\s*(?:Tool|Status|Result):/im.test(finalReplyContent)
         )
-        // Trust the primary model (qwen4:35b-a3b) when it has tools in hand and produces a clean answer.
-        // Only run deterministic/System-1 rejection when raw/leaked tool syntax appears or reply is empty.
-        if (!isProactive && (looksLikeLeakedToolSyntax || (!finalReplyContent && !sharedState.visualActionExecuted))) {
+        const isShortReply = Boolean(finalReplyContent && finalReplyContent.length < 300)
+        // Trust the primary model (qwen4:35b-a3b) on substantial (>= 300 char) clean answers.
+        // Run deterministic/System-1 checks on leaked syntax, empty replies, or short (< 300 char) replies (narrowly for unexecuted "Let me..." intent only).
+        if (!isProactive && (looksLikeLeakedToolSyntax || (!finalReplyContent && !sharedState.visualActionExecuted) || isShortReply)) {
           pendingEval = await this.evaluatePendingWork({
             ollamaContext,
             executedTools,
             assistantText: finalReplyContent || rawContent,
             channelHistory,
-            visualActionExecuted: sharedState.visualActionExecuted
+            visualActionExecuted: sharedState.visualActionExecuted,
+            shortReplyIntentOnly: isShortReply && !looksLikeLeakedToolSyntax && Boolean(finalReplyContent)
           })
         }
 
@@ -972,6 +1058,36 @@ class AgentTurnManager {
             content: directive
           })
           continue
+        }
+
+        // If retries are exhausted and the model STILL emitted an unexecuted "Let me..." promise after tools ran,
+        // force one final synthesis turn with tools: [] so the user gets a real answer instead of a dangling promise.
+        if (pendingEval.isPending && executedTools.length > 0 && !pendingEval.isRawOrSimulated && !sharedState.visualActionExecuted) {
+          logger.info(`AgentTurnManager: Pending retries exhausted at step ${step + 1}; forcing final synthesis pass with tools: [].`)
+          channelHistory.messages.push({ role: 'assistant', content: finalReplyContent || rawContent })
+          channelHistory.messages.push({
+            role: 'user',
+            content: '[SYSTEM DIRECTIVE: Do NOT say "let me check/try" or promise further tool calls. Summarize your findings so far and give the user a complete, direct answer now.]'
+          })
+          const forcedSynth = await queryFn(
+            [...channelHistory.messages],
+            { ...ollamaContext, tools: [], think: false },
+            this.botName,
+            null
+          )
+          const forcedText = (forcedSynth?.message?.content || '').trim()
+          if (forcedText) {
+            finalReplyContent = forcedText
+            if (typeof urlVerifierFn === 'function') {
+              try {
+                const postSynthUrlCheck = await urlVerifierFn(finalReplyContent, channelHistory.messages)
+                if (postSynthUrlCheck.broken.length > 0) {
+                  const { scrubBrokenUrls } = require('./urlVerifier')
+                  finalReplyContent = scrubBrokenUrls(finalReplyContent, postSynthUrlCheck.broken)
+                }
+              } catch (_) {}
+            }
+          }
         }
 
         // If retries exhausted or step limit reached, suppress raw/simulated tool output or empty content.
@@ -1114,7 +1230,7 @@ class AgentTurnManager {
             })
             tracker.finishAction(toolCall.name, executionResult.success)
             let rawObs = executionResult.output
-            let visionImages = null
+            let visionImages = Array.isArray(executionResult.images) ? executionResult.images : null
             if (rawObs && typeof rawObs === 'object' && Array.isArray(rawObs._vision_images)) {
               visionImages = rawObs._vision_images
               const { _vision_images: _omit, ...rest } = rawObs
@@ -1123,7 +1239,7 @@ class AgentTurnManager {
             const sanitizedOutput = AgentTurnManager.sanitizeObservation(rawObs)
             channelHistory.messages.push({
               role: 'user',
-              content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`,
+              content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\n${visionImages && visionImages.length > 0 ? 'The captured screenshot is attached to this message as an image — inspect it visually now. ' : ''}Review this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`,
               ...(visionImages && visionImages.length > 0 ? { images: visionImages } : {})
             })
           }
@@ -1316,16 +1432,20 @@ class AgentTurnManager {
 
         // Sanitize observation and feed back into context (preserving multimodal vision images if present)
         let rawObs = executionResult.output
-        let visionImages = null
+        let visionImages = Array.isArray(executionResult.images) ? executionResult.images : null
         if (rawObs && typeof rawObs === 'object' && Array.isArray(rawObs._vision_images)) {
           visionImages = rawObs._vision_images
           const { _vision_images: _omit, ...rest } = rawObs
           rawObs = rest
         }
         const sanitizedOutput = AgentTurnManager.sanitizeObservation(rawObs)
+        const isReactionOnlyAction = (toolCall.name === 'add_reaction' || toolCall.name === 'remove_reaction') && executionResult.success
+        const followUpHint = isReactionOnlyAction
+          ? 'Reaction completed. If the reaction alone is a sufficient acknowledgment (e.g. a casual comment or reminder not asking you a question), respond with exactly SILENT to end the turn without sending a redundant text reply. Otherwise, call any needed tools or write your reply.'
+          : `${visionImages && visionImages.length > 0 ? 'The captured screenshot is attached to this message as an image — inspect it visually now. ' : ''}Review this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`
         channelHistory.messages.push({
           role: 'user',
-          content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\nReview this result. If more tools are needed to fulfill the user's request, call them now. Otherwise, synthesize your complete response.`,
+          content: `[TOOL OBSERVATION for "${toolCall.name}"]:\n${sanitizedOutput}\n\n${followUpHint}`,
           ...(visionImages && visionImages.length > 0 ? { images: visionImages } : {})
         })
       }

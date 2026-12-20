@@ -2,12 +2,13 @@ const axios = require('axios')
 const wiki = require('wikipedia')
 const { fetchPageText, extractUrls } = require('../summarize')
 const { queryOllama } = require('../ollama')
+const nodeHealth = require('../nodeHealth')
 const logger = require('../../logger')
 
 const SEARXNG_TIMEOUT_MS = 3500
 const PAGE_FETCH_TIMEOUT_MS = 1800
 const WIKI_TIMEOUT_MS = 1500
-const DISTILL_THRESHOLD_CHARS = 6500
+const DISTILL_THRESHOLD_CHARS = 12000
 
 function isValidHttpUrl (raw) {
   if (!raw || typeof raw !== 'string') return false
@@ -22,13 +23,17 @@ function isValidHttpUrl (raw) {
 function urlToSearchQuery (rawUrl) {
   try {
     const u = new URL(rawUrl)
+    for (const param of ['sq', 'q', 'k', 's', 'query', 'search', 'keyword', 'term']) {
+      const val = (u.searchParams.get(param) || '').trim()
+      if (val.length >= 3) return val.slice(0, 120)
+    }
     const slug = decodeURIComponent(u.pathname || '')
       .replace(/\.(html?|php|aspx?|jsp)$/i, '')
       .replace(/^\/(p|dp|gp\/product|product|products|shop|item)\//i, '')
       .replace(/[-_/]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
-    if (slug.length >= 4) return slug.slice(0, 120)
+    if (slug.length >= 4 && !/^(search|browse|index|home|results)$/i.test(slug)) return slug.slice(0, 120)
     return u.hostname.replace(/^www\./i, '')
   } catch (_) {
     return rawUrl
@@ -39,72 +44,102 @@ function urlToSearchQuery (rawUrl) {
  * Primary fast local meta-search via self-hosted SearXNG JSON API.
  * Returns { results, answers, infoboxes } or null if unconfigured/unavailable.
  */
-async function searchViaSearXNG (query, { category = 'general' } = {}) {
-  const baseUrl = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '')
-  if (!baseUrl) return null
+const VALID_TIME_RANGES = new Set(['day', 'week', 'month', 'year'])
 
-  try {
-    const start = Date.now()
-    const isImages = category === 'images'
-    const res = await axios.get(`${baseUrl}/search`, {
-      params: {
-        q: query,
-        format: 'json',
-        language: 'en',
-        ...(isImages ? { categories: 'images' } : {})
-      },
-      timeout: SEARXNG_TIMEOUT_MS
-    })
+function getSearxCandidates () {
+  const candidates = []
+  const primary = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '')
+  const fallback = (process.env.SEARXNG_FALLBACK_URL || '').trim().replace(/\/+$/, '')
+  if (primary) candidates.push({ id: 'search', label: 'primary', url: primary })
+  if (fallback && fallback !== primary) candidates.push({ id: 'search_backup', label: 'backup', url: fallback })
+  return candidates
+}
 
-    const data = res?.data
-    if (!data || !Array.isArray(data.results)) return null
+async function searchViaSearXNG (query, { category = 'general', timeRange = '' } = {}) {
+  const candidates = getSearxCandidates()
+  if (candidates.length === 0) return null
 
-    if (isImages) {
-      const seenImg = new Set()
-      const images = []
-      for (const r of data.results) {
-        const imgUrl = (r.img_src || '').trim()
-        if (!imgUrl || !/^https?:\/\//i.test(imgUrl) || seenImg.has(imgUrl)) continue
-        seenImg.add(imgUrl)
-        images.push({
-          title: (r.title || 'Image').trim(),
-          imageUrl: imgUrl,
-          pageUrl: (r.url || '').trim(),
-          resolution: r.resolution || ''
-        })
-        if (images.length >= 8) break
-      }
-      logger.info(`web_search: SearXNG returned ${images.length} image result(s) in ${Date.now() - start}ms`)
-      return { results: [], answers: [], infoboxes: [], images }
+  const isImages = category === 'images'
+  const isNews = category === 'news'
+  const cleanTimeRange = VALID_TIME_RANGES.has(String(timeRange || '').toLowerCase().trim())
+    ? String(timeRange).toLowerCase().trim()
+    : ''
+
+  for (const candidate of candidates) {
+    const cachedOnline = nodeHealth.isOnline(candidate.id)
+    if (cachedOnline === false) {
+      logger.info(`web_search: Skipping offline SearXNG ${candidate.label} (${candidate.url}) in 0ms`)
+      continue
     }
 
-    const seen = new Set()
-    const results = []
-    for (const r of data.results) {
-      const link = (r.url || '').trim()
-      if (!isValidHttpUrl(link) || seen.has(link)) continue
-      seen.add(link)
-      results.push({
-        title: (r.title || '').trim(),
-        link,
-        snippet: (r.content || '').trim()
+    try {
+      const start = Date.now()
+      const res = await axios.get(`${candidate.url}/search`, {
+        params: {
+          q: query,
+          format: 'json',
+          language: 'en',
+          ...(isImages ? { categories: 'images' } : {}),
+          ...(isNews ? { categories: 'news' } : {}),
+          ...(cleanTimeRange ? { time_range: cleanTimeRange } : {})
+        },
+        timeout: SEARXNG_TIMEOUT_MS
       })
-      if (results.length >= 6) break
+
+      const data = res?.data
+      if (!data || !Array.isArray(data.results)) continue
+
+      nodeHealth.markStatus(candidate.id, true)
+
+      if (isImages) {
+        const seenImg = new Set()
+        const images = []
+        for (const r of data.results) {
+          const imgUrl = (r.img_src || '').trim()
+          if (!imgUrl || !/^https?:\/\//i.test(imgUrl) || seenImg.has(imgUrl)) continue
+          seenImg.add(imgUrl)
+          images.push({
+            title: (r.title || 'Image').trim(),
+            imageUrl: imgUrl,
+            pageUrl: (r.url || '').trim(),
+            resolution: r.resolution || ''
+          })
+          if (images.length >= 8) break
+        }
+        logger.info(`web_search: SearXNG (${candidate.label}) returned ${images.length} image result(s) in ${Date.now() - start}ms`)
+        return { results: [], answers: [], infoboxes: [], images }
+      }
+
+      const seen = new Set()
+      const results = []
+      for (const r of data.results) {
+        const link = (r.url || '').trim()
+        if (!isValidHttpUrl(link) || seen.has(link)) continue
+        seen.add(link)
+        results.push({
+          title: (r.title || '').trim(),
+          link,
+          snippet: (r.content || '').trim()
+        })
+        if (results.length >= 6) break
+      }
+
+      const answers = Array.isArray(data.answers) ? data.answers.filter(Boolean).slice(0, 3) : []
+      const infoboxes = Array.isArray(data.infoboxes) ? data.infoboxes.slice(0, 2) : []
+
+      if (results.length === 0 && answers.length === 0 && infoboxes.length === 0) {
+        continue
+      }
+
+      logger.info(`web_search: SearXNG (${candidate.label}) returned ${results.length} results in ${Date.now() - start}ms`)
+      return { results, answers, infoboxes }
+    } catch (err) {
+      nodeHealth.markStatus(candidate.id, false)
+      logger.info(`web_search: SearXNG ${candidate.label} unavailable (${err.message}); trying next fallback`)
     }
-
-    const answers = Array.isArray(data.answers) ? data.answers.filter(Boolean).slice(0, 3) : []
-    const infoboxes = Array.isArray(data.infoboxes) ? data.infoboxes.slice(0, 2) : []
-
-    if (results.length === 0 && answers.length === 0 && infoboxes.length === 0) {
-      return null
-    }
-
-    logger.info(`web_search: SearXNG returned ${results.length} results in ${Date.now() - start}ms`)
-    return { results, answers, infoboxes }
-  } catch (err) {
-    logger.info(`web_search: SearXNG unavailable (${err.message}); falling back`)
-    return null
   }
+
+  return null
 }
 
 /**
@@ -195,12 +230,16 @@ async function searchViaGoogleGrounding (query) {
 
 module.exports = {
   name: 'web_search',
-  description: 'Searches the web (general pages or direct image URLs via type="images") and fetches static page text/Wikipedia for news, patch notes, reviews, images, general research, or finding URLs. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first. For JavaScript-rendered SPAs, store locators, dynamic menus, or pages requiring clicks/typing/geolocation, use browse_page instead.',
+  description: 'Searches the web (general pages, recent news via type="news", or direct image URLs via type="images") with optional freshness filtering (time_range: "day"|"week"|"month"|"year") and fetches static page text/Wikipedia. For structured live data with keyless public APIs (weather, timezones, exchange rates, crypto, GitHub/npm), prefer http_request first. For JavaScript-rendered SPAs, store locators, dynamic menus, or pages requiring clicks/typing/geolocation, use browse_page instead.',
   schema: {
     query: 'The search query or target URL to investigate.',
     type: {
       type: 'string',
-      description: 'Optional search type: "general" (default) or "images" (returns verified direct image URLs and source links).'
+      description: 'Optional search type: "general" (default), "news" (recent news articles), or "images" (returns verified direct image URLs and source links).'
+    },
+    time_range: {
+      type: 'string',
+      description: 'Optional freshness filter: "day", "week", "month", or "year" (great for recent news, patches, or releases).'
     }
   },
   execute: async (bot, channel, params, context) => {
@@ -208,11 +247,12 @@ module.exports = {
     if (!query) return '[SYSTEM: Error - No search query or URL provided.]'
 
     const searchType = String(params.type || 'general').toLowerCase().trim()
+    const timeRange = String(params.time_range || '').toLowerCase().trim()
     const startTime = Date.now()
-    logger.info(`Action: web_search (${searchType}) executing for: "${query}"`)
+    logger.info(`Action: web_search (${searchType}${timeRange ? `, ${timeRange}` : ''}) executing for: "${query}"`)
 
     if (searchType === 'images') {
-      const imgRes = await searchViaSearXNG(query, { category: 'images' })
+      const imgRes = await searchViaSearXNG(query, { category: 'images', timeRange })
       if (imgRes && Array.isArray(imgRes.images) && imgRes.images.length > 0) {
         const formatted = imgRes.images
           .map((img, i) => `${i + 1}. **${img.title}**${img.resolution ? ` (${img.resolution})` : ''}\n   - Image URL: ${img.imageUrl}${img.pageUrl ? `\n   - Source: ${img.pageUrl}` : ''}`)
@@ -262,7 +302,10 @@ module.exports = {
         const localSources = []
         let searchResults = []
 
-        const searx = await searchViaSearXNG(effectiveQuery)
+        const searx = await searchViaSearXNG(effectiveQuery, {
+          category: searchType === 'news' ? 'news' : 'general',
+          timeRange
+        })
         if (searx) {
           for (const answer of searx.answers) {
             localSources.push({
@@ -366,7 +409,8 @@ module.exports = {
         const distilledText = (distillRes?.response || distillRes?.message?.content || '').trim()
         if (distilledText && distilledText.length > 50) {
           logger.info(`web_search: Completed with distillation in ${Date.now() - startTime}ms`)
-          return `[SYSTEM: WEB SEARCH RESULTS (Distilled Knowledge)]\n${distilledText}\n\n[INSTRUCTIONS]: Use this real-time distilled information to formulate your answer.`
+          const sourceLinks = contentSources.map(s => `- ${s.source}`).join('\n')
+          return `[SYSTEM: WEB SEARCH RESULTS (Distilled Knowledge)]\n${distilledText}\n\n[VERIFIED SOURCE URLS]\n${sourceLinks}\n\n[INSTRUCTIONS]: Use this real-time distilled information and the verified source URLs above to formulate your answer.`
         }
       } catch (distillErr) {
         logger.warn(`web_search: Local distillation failed: ${distillErr.message}; using raw extracts`)
@@ -374,8 +418,10 @@ module.exports = {
     }
 
     logger.info(`web_search: Completed with ${contentSources.length} sources in ${Date.now() - startTime}ms`)
-    return `[SYSTEM: WEB SEARCH RESULTS]\n${combinedRaw.substring(0, 6000)}\n\n[INSTRUCTIONS]: Use this real-time information to formulate your answer.`
+    return `[SYSTEM: WEB SEARCH RESULTS]\n${combinedRaw.substring(0, 10000)}\n\n[INSTRUCTIONS]: Use this real-time information to formulate your answer.`
   },
   searchViaSearXNG,
-  searchViaGoogleGrounding
+  searchViaGoogleGrounding,
+  isValidHttpUrl,
+  urlToSearchQuery
 }

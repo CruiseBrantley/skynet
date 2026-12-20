@@ -551,60 +551,90 @@ class DiscordAdapter {
       const dmChannel = user.dmChannel || await user.createDM().catch(() => null)
       if (!dmChannel || typeof dmChannel.send !== 'function') return null
 
+      const fs = require('fs')
+      const path = require('path')
       const { EmbedBuilder } = require('discord.js')
 
-      // Vibrant palette for visual differentiation between turns
-      const EMBED_COLORS = [
-        0x5865F2, // Blurple
-        0x57F287, // Green
-        0xFEE75C, // Yellow
-        0xEB459E, // Fuchsia
-        0xED4245, // Red
-        0x00B0F4, // Sky Blue
-        0x9B59B6, // Purple
-        0xE67E22, // Orange
-        0x1ABC9C, // Teal
-        0xE91E63 // Pink
-      ]
-      const randomColor = EMBED_COLORS[Math.floor(Math.random() * EMBED_COLORS.length)]
+      // Extract any local Web Chat artifact images (![name](/api/artifacts/...)) so they render natively in Discord
+      const webArtifactsDir = path.join(__dirname, '../../data/web_artifacts')
+      const files = []
+      let cleanedReply = String(replyContent || '').trim()
+      const artifactImgRe = /!\[([^\]]*)\]\(\/api\/(?:chat\/)?artifacts\/([^)\s]+)\)/g
+      cleanedReply = cleanedReply.replace(artifactImgRe, (_m, altName, encodedFile) => {
+        try {
+          const safeFile = path.basename(decodeURIComponent(encodedFile))
+          const fullPath = path.join(webArtifactsDir, safeFile)
+          if (fs.existsSync(fullPath) && files.length < 4) {
+            files.push({ attachment: fullPath, name: altName || safeFile })
+          }
+        } catch (_) {}
+        return ''
+      }).trim()
+
+      // Format user prompt as a clean blockquote at the top (always chronological: prompt -> reply)
+      const rawPrompt = String(userPrompt || '').trim()
+      const promptBlock = rawPrompt
+        ? rawPrompt
+          .slice(0, 500)
+          .split('\n')
+          .map(line => `> ${line}`)
+          .join('\n') + (rawPrompt.length > 500 ? '…' : '')
+        : '> *(Attachment)*'
+
+      const maxFirstReply = Math.max(500, 4000 - promptBlock.length - 4)
+      const firstReplyChunk = cleanedReply.length > maxFirstReply
+        ? cleanedReply.slice(0, maxFirstReply).trimEnd()
+        : cleanedReply
+      const overflowReply = cleanedReply.length > maxFirstReply
+        ? cleanedReply.slice(maxFirstReply).trimStart()
+        : ''
+
+      const description = firstReplyChunk
+        ? `${promptBlock}\n\n${firstReplyChunk}`
+        : promptBlock
+
+      const uniqueTools = Array.isArray(executedTools)
+        ? [...new Set(executedTools.map(t => (typeof t === 'string' ? t : t?.name)).filter(Boolean))]
+        : []
+      const footerText = uniqueTools.length > 0
+        ? `Web Chat · ${uniqueTools.join(', ')}`
+        : 'Web Chat'
 
       const embed = new EmbedBuilder()
-        .setColor(randomColor)
-        .setTitle('💬 Web Chat Turn')
+        .setColor(0x4B90FF)
+        .setAuthor({
+          name: user.globalName || user.username || 'You',
+          iconURL: typeof user.displayAvatarURL === 'function' ? user.displayAvatarURL({ size: 64 }) : undefined
+        })
+        .setDescription(description)
+        .setFooter({
+          text: footerText.slice(0, 2000),
+          iconURL: typeof this.client.user?.displayAvatarURL === 'function' ? this.client.user.displayAvatarURL({ size: 64 }) : undefined
+        })
         .setTimestamp()
 
-      const truncatedPrompt = (userPrompt || '').length > 1000
-        ? userPrompt.substring(0, 997) + '...'
-        : (userPrompt || '*[No Prompt]*')
+      if (files.length === 1 && /\.(png|jpe?g|gif|webp)$/i.test(files[0].name)) {
+        embed.setImage(`attachment://${files[0].name}`)
+      }
 
-      embed.addFields({
-        name: '👤 You (via Web)',
-        value: truncatedPrompt
+      const sentMessage = await dmChannel.send({
+        embeds: [embed],
+        ...(files.length > 0 ? { files } : {})
       })
 
-      // If reply fits inside embed value (max 1024 chars), put in field
-      if (replyContent && replyContent.length <= 1024) {
-        embed.addFields({
-          name: `🤖 ${this.client.user?.username || 'Skynet'}`,
-          value: replyContent
-        })
-      } else if (replyContent) {
-        // Embed description can hold up to 4096 characters
-        if (replyContent.length <= 4000) {
-          embed.setDescription(`**🤖 ${this.client.user?.username || 'Skynet'}:**\n\n${replyContent}`)
-        } else {
-          embed.setDescription(`**🤖 ${this.client.user?.username || 'Skynet'}:**\n\n${replyContent.substring(0, 3990)}... *(truncated)*`)
+      // Send any remaining text cleanly as continuation embeds instead of truncating
+      if (overflowReply) {
+        let rest = overflowReply
+        while (rest.length > 0) {
+          const slice = rest.slice(0, 3900)
+          rest = rest.slice(3900)
+          const contEmbed = new EmbedBuilder()
+            .setColor(0x4B90FF)
+            .setDescription(slice)
+          await dmChannel.send({ embeds: [contEmbed] })
         }
       }
 
-      if (Array.isArray(executedTools) && executedTools.length > 0) {
-        const toolNames = executedTools.map(t => `\`${t.name}\``).join(', ')
-        embed.setFooter({ text: `Tools Executed: ${toolNames}` })
-      } else {
-        embed.setFooter({ text: 'Origin: Local Web UI' })
-      }
-
-      const sentMessage = await dmChannel.send({ embeds: [embed] })
       return sentMessage?.id || null
     } catch (err) {
       logger.warn(`DiscordAdapter: mirrorWebTurnToOwner error: ${err.message}`)

@@ -96,6 +96,8 @@ describe('Config Error Handling & Branching', () => {
   describe('Speak Branching', () => {
     test('should log error when TTS_MODEL is missing', async () => {
       const speak = require('../commands/speak')
+      const tts = require('../util/tts')
+      const ttsSpy = jest.spyOn(tts, 'synthesizeToWav').mockRejectedValueOnce(new Error('TTS_MODEL is not configured'))
       const originalModel = process.env.TTS_MODEL
       delete process.env.TTS_MODEL
 
@@ -120,6 +122,7 @@ describe('Config Error Handling & Branching', () => {
       const logger = require('../logger')
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('Encountered an error speaking'), expect.anything())
 
+      ttsSpy.mockRestore()
       process.env.TTS_MODEL = originalModel
     })
   })

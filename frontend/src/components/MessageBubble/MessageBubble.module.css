@@ -96,6 +96,9 @@
   line-height: 1.7;
   color: var(--text-primary);
   word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .markdownContent > *:first-child {
@@ -188,6 +191,15 @@
   font-weight: 600;
 }
 
+.markdownContent img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
+  margin: 0.75rem 0;
+  display: block;
+  border: 1px solid var(--border-subtle);
+}
+
 /* Code blocks with copy header */
 .codeBlock {
   margin: 0.85rem 0;
@@ -195,6 +207,7 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-code);
   overflow: hidden;
+  max-width: 100%;
 }
 
 .codeHeader {

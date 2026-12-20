@@ -672,15 +672,22 @@ Reason: Recording health check timestamp for diagnostics.`
     try {
       const { queryLocalOrRemote } = require('./ollama')
       const actionExecutor = require('./ActionExecutor')
-      const tools = typeof actionExecutor.getOllamaToolsSchema === 'function'
+      const AGENT_LOOP_TOOLS = new Set([
+        'manage_triggers', 'trigger_self_healing', 'remember', 'forget', 'recall',
+        'schedule_task', 'cancel_task', 'update_task', 'list_tasks',
+        'get_command_logs', 'get_command_stats', 'get_host_stats',
+        'read_state', 'write_state', 'audit_memories', 'manage_workflows'
+      ])
+      const allTools = typeof actionExecutor.getOllamaToolsSchema === 'function'
         ? actionExecutor.getOllamaToolsSchema({ isOwner: true, isPrivate: true })
         : []
+      const tools = allTools.filter(t => AGENT_LOOP_TOOLS.has(t?.function?.name))
 
       result = await queryLocalOrRemote('/api/chat', {
         messages,
         ...(tools.length > 0 ? { tools } : {}),
         options: {
-          num_ctx: 8192,
+          num_ctx: parseInt(process.env.OLLAMA_NUM_CTX, 10) || 65536,
           temperature: 0.3
         }
       }, null, { allowCloudFallback: false })
