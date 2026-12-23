@@ -199,10 +199,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             onPaste={handlePaste}
             placeholder={
               isListening
-                ? "Listening... tap mic to finish"
+                ? "Listening... tap mic"
                 : isTranscribing
                   ? "Transcribing..."
-                  : "Message Skynet or enter /command..."
+                  : "Message Skynet..."
             }
             rows={1}
             disabled={disabled || isTranscribing}

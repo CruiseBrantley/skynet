@@ -92,7 +92,7 @@ export const App: React.FC = () => {
   }, [isStreaming, voiceEnabled, messages, speak]);
 
   const canAccessHome = Boolean(user?.isOwner);
-  const currentTab = canAccessHome ? activeTab : "chat";
+  const currentTab: "chat" | "home" = canAccessHome ? activeTab : "chat";
 
   const handleSelectTab = (tab: "chat" | "home") => {
     setActiveTab(tab);
@@ -105,6 +105,36 @@ export const App: React.FC = () => {
       // ignore history errors
     }
   };
+
+  const chatPane = (
+    <div className={styles.chatPane}>
+      <ChatContainer
+        messages={messages}
+        isStreaming={isStreaming}
+        isRecovering={isRecovering}
+        thinkingStatus={thinkingStatus}
+        activitySteps={activitySteps}
+        activePrompt={activePrompt}
+        user={user}
+        onQuickPrompt={sendMessage}
+        onAnswerPrompt={answerPrompt}
+        speakingId={speakingId}
+        onSpeak={speak}
+        onStopSpeaking={stopSpeaking}
+      />
+      <ChatInput
+        onSend={sendMessage}
+        onStop={stopStreaming}
+        disabled={isStreaming}
+        isListening={isListening}
+        isTranscribing={isTranscribing}
+        micSupported={micSupported}
+        micError={micError}
+        voiceEnabled={voiceEnabled}
+        onToggleMic={toggleListening}
+      />
+    </div>
+  );
 
   return (
     <div className={styles.appContainer}>
@@ -121,35 +151,19 @@ export const App: React.FC = () => {
         onSelectTab={canAccessHome ? handleSelectTab : undefined}
       />
       {currentTab === "home" ? (
-        <HomeDashboard />
+        <HomeDashboard
+          homeCommand={{
+            isListening,
+            isTranscribing,
+            micSupported,
+            voiceEnabled,
+            onToggleMic: toggleListening,
+            onSpeak: speak,
+            onOpenChat: () => handleSelectTab("chat")
+          }}
+        />
       ) : (
-        <>
-          <ChatContainer
-            messages={messages}
-            isStreaming={isStreaming}
-            isRecovering={isRecovering}
-            thinkingStatus={thinkingStatus}
-            activitySteps={activitySteps}
-            activePrompt={activePrompt}
-            user={user}
-            onQuickPrompt={sendMessage}
-            onAnswerPrompt={answerPrompt}
-            speakingId={speakingId}
-            onSpeak={speak}
-            onStopSpeaking={stopSpeaking}
-          />
-          <ChatInput
-            onSend={sendMessage}
-            onStop={stopStreaming}
-            disabled={isStreaming}
-            isListening={isListening}
-            isTranscribing={isTranscribing}
-            micSupported={micSupported}
-            micError={micError}
-            voiceEnabled={voiceEnabled}
-            onToggleMic={toggleListening}
-          />
-        </>
+        chatPane
       )}
     </div>
   );

@@ -60,6 +60,10 @@ function summarizeAttributes (domain, attrs = {}) {
   if (domain === 'light') {
     if (typeof attrs.brightness === 'number') out.brightness_pct = Math.round((attrs.brightness / 255) * 100)
     if (attrs.color_temp_kelvin) out.kelvin = attrs.color_temp_kelvin
+    if (attrs.min_color_temp_kelvin && attrs.max_color_temp_kelvin) {
+      out.kelvin_range = `${attrs.min_color_temp_kelvin}-${attrs.max_color_temp_kelvin}K`
+    }
+    if (Array.isArray(attrs.supported_color_modes)) out.color_modes = attrs.supported_color_modes
   } else if (domain === 'climate') {
     if (attrs.current_temperature !== undefined) out.current_temp = attrs.current_temperature
     if (attrs.temperature !== undefined) out.target_temp = attrs.temperature
@@ -94,7 +98,7 @@ module.exports = {
     service: 'string (optional) — service name for "call_service" (e.g. "turn_on", "set_temperature", "volume_set", "start")',
     search: 'string (optional) — case-insensitive search substring for "list" (matches entity_id and friendly name, e.g. "office", "kitchen", "tv")',
     temperature: 'number (optional) — target temperature for "set_temperature"',
-    service_data: 'object (optional) — extra parameters passed to Home Assistant service (e.g. { "brightness_pct": 50, "hvac_mode": "cool" })'
+    service_data: 'object (optional) — extra parameters passed directly to Home Assistant service. For lights, use valid HA keys such as "brightness_pct" (0-100), "color_temp_kelvin" (integer Kelvin within the light\'s kelvin_range, e.g. 2700-6500 — never a string in color_temp), "rgb_color" ([r,g,b]), or "color_name" (CSS color name). For climate, use "hvac_mode" / "temperature".'
   },
   execute: async (bot, channel, params = {}, context = {}) => {
     const isOwner = Boolean(
@@ -197,7 +201,16 @@ module.exports = {
       let domain = params.domain ? String(params.domain).trim().toLowerCase() : ''
       let service = params.service ? String(params.service).trim().toLowerCase() : ''
       let entityId = params.entity_id ? String(params.entity_id).trim() : ''
-      const serviceData = (params.service_data && typeof params.service_data === 'object') ? { ...params.service_data } : {}
+      if (
+        params.service_data !== undefined &&
+        (typeof params.service_data !== 'object' || params.service_data === null || Array.isArray(params.service_data))
+      ) {
+        return {
+          success: false,
+          error: 'Parameter "service_data" must be a JSON object (not a JSON-encoded string or array), e.g. { "brightness_pct": 50, "color_temp_kelvin": 4000 }.'
+        }
+      }
+      const serviceData = params.service_data ? { ...params.service_data } : {}
 
       if (!entityId && params.target) {
         const states = await fetchStatesCached(baseUrl, headers)

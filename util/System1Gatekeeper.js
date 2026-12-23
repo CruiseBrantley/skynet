@@ -463,47 +463,49 @@ class System1Gatekeeper {
       const start = Date.now()
       const state = this.buildEvaluationState(message, botId)
 
+      const questions = {
+        reply: choice(
+          'Should Skynet reply to the latest message?',
+          {
+            interject: 'Directly addresses, commands, or expects a reply from Skynet.',
+            insight: 'Seeks factual help or troubleshooting where Skynet can assist unobtrusively.',
+            ignore: 'Chat between others, banter, or no reply needed.'
+          }
+        ),
+        reaction: noul(
+          'Is this message especially funny, shocking, hype, or notable enough to warrant an emoji reaction (not routine chat)?'
+        )
+      }
+      if ((message.content || '').trim().length >= 14) {
+        questions.worth_remembering = noul(
+          'Does this share a durable personal fact, preference, hobby, life event, or group plan worth remembering?'
+        )
+      }
+
       const res = await this.client.systemOne({
         state,
         signal: evalAbort.signal,
-        questions: {
-          reaction: choice(
-            'Is this message especially funny, shocking, hype, or notable enough that reacting with an emoji is genuinely warranted and not excessive?',
-            {
-              warranted: 'The message has clear emotional punch, standout wit, excitement, shock, or notable value that strongly warrants an emoji reaction.',
-              banter: 'The message is casual banter, dry humor, sarcasm, minor venting, or friendly chat where an emoji reaction is not strictly warranted.',
-              unwarranted: 'The message is routine conversational text, mundane discussion, or reacting would be tone-deaf or excessive.'
-            }
-          ),
-          interject: choice(
-            'Does the latest message address Skynet, command Skynet, continue an active exchange with Skynet, or expect a response from Skynet?',
-            {
-              addressed_to_bot: 'The user is talking directly to Skynet, answering Skynet, following up on or reacting to Skynet\'s immediately preceding message, commanding Skynet, or expecting a response.',
-              conversational_mention: 'The user mentioned Skynet or AI in passing to other users, but is not commanding or asking Skynet to respond.',
-              not_addressed: 'The user is talking to other users and not addressing Skynet.'
-            }
-          ),
-          insight: choice(
-            'Does this message ask a question, describe a problem, or present an opportunity where the bot can assist with timely, helpful information without being obtrusive?',
-            {
-              clear_help_needed: 'The user is seeking factual assistance, troubleshooting, or information that the bot can assist with in a timely, helpful way.',
-              rhetorical_or_casual: 'The user is asking a rhetorical question, casually chatting, or discussing a topic without needing bot intervention.',
-              no_help_needed: 'The user is not seeking assistance or the bot should not interrupt.'
-            }
-          ),
-          worth_remembering: noul(
-            'Did a user in this message share something worth quietly remembering for future conversations — such as a personal fact, preference, travel or life event, game/show/hobby they are into, ongoing project, schedule, or notable group plan/decision?'
-          )
-        }
+        questions
       })
 
       this._hasLoggedOffline = false
       const latencyMs = Date.now() - start
+      const replyProbs = res?.answers?.reply?.probabilities || null
       const reactionProb = res?.answers?.reaction?.probabilities?.warranted ?? (res?.answers?.reaction?.noul ?? 0)
-      const interjectProb = res?.answers?.interject?.probabilities?.addressed_to_bot ?? (res?.answers?.interject?.noul ?? 0)
-      const insightProb = res?.answers?.insight?.probabilities?.clear_help_needed ?? (res?.answers?.insight?.noul ?? 0)
+      let interjectProb = replyProbs?.interject ?? res?.answers?.interject?.probabilities?.addressed_to_bot ?? (res?.answers?.interject?.noul ?? 0)
+      let insightProb = replyProbs?.insight ?? res?.answers?.insight?.probabilities?.clear_help_needed ?? (res?.answers?.insight?.noul ?? 0)
       const memoryProb = res?.answers?.worth_remembering?.noul ?? 0
       const selectedEmojiChoice = res?.answers?.emoji?.choice || null
+
+      // Prevent interject/insight probability splitting on the 3-way reply choice from dropping a clear reply
+      if (replyProbs && typeof replyProbs.interject === 'number' && typeof replyProbs.insight === 'number') {
+        const combinedReplyProb = replyProbs.interject + replyProbs.insight
+        if (replyProbs.interject >= replyProbs.insight) {
+          interjectProb = combinedReplyProb
+        } else {
+          insightProb = combinedReplyProb
+        }
+      }
 
       logger.info(
         `System1Gatekeeper: #${channelName} evaluated in ${latencyMs}ms ` +

@@ -225,6 +225,12 @@
   font-weight: 600;
 }
 
+@media (max-width: 1099px) {
+  .splitTabBtn {
+    display: none;
+  }
+}
+
 .dmPendingBadge {
   display: inline-flex;
   align-items: center;
@@ -392,6 +398,12 @@
   background: rgba(75, 144, 255, 0.2);
   color: #8ab4f8;
   font-weight: 600;
+}
+
+@media (max-width: 1099px) {
+  .splitTabBtn {
+    display: none;
+  }
 }
 
 .dmPendingBadge {

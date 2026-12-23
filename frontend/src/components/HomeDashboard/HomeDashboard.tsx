@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import styles from "./HomeDashboard.module.css";
 import { CameraCard } from "./CameraCard";
+import { CameraFloorplan } from "./CameraFloorplan";
 import { DeviceControlModal, type ModalHomeEntity } from "./DeviceControlModal";
+import { HomeCommandDrawer, type HomeCommandProps } from "./HomeCommandDrawer";
 
 interface HomeEntity extends ModalHomeEntity {
   current_temp: number | null;
@@ -82,8 +84,14 @@ function sortEntities(list: HomeEntity[]): HomeEntity[] {
   });
 }
 
-export const HomeDashboard: React.FC = () => {
+interface HomeDashboardProps {
+  homeCommand?: HomeCommandProps;
+}
+
+export const HomeDashboard: React.FC<HomeDashboardProps> = ({ homeCommand }) => {
   const [entities, setEntities] = useState<HomeEntity[]>([]);
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>(getInitialFilter);
@@ -91,6 +99,7 @@ export const HomeDashboard: React.FC = () => {
   const [search, setSearch] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [expandedSegments, setExpandedSegments] = useState<Record<string, boolean>>({});
+  const [cameraView, setCameraView] = useState<"map" | "grid">("map");
   const [streamAllCams, setStreamAllCams] = useState(false);
   const [modalEntityId, setModalEntityId] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
@@ -136,21 +145,87 @@ export const HomeDashboard: React.FC = () => {
     }
   }, []);
 
+  const fetchFavorites = useCallback(async () => {
+    try {
+      const res = await fetch("/api/chat/home/favorites", { credentials: "include", cache: "no-store" });
+      const data = await res.json();
+      if (res.ok && data.ok && Array.isArray(data.favorites)) {
+        setFavorites(data.favorites);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const toggleFavorite = useCallback((entityId: string) => {
+    setFavorites((prev) => {
+      const exists = prev.includes(entityId);
+      const next = exists ? prev.filter((id) => id !== entityId) : [...prev, entityId];
+      fetch("/api/chat/home/favorites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ favorites: next })
+      }).catch(() => {});
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     fetchStates();
+    fetchFavorites();
+
+    // Real-time <50ms state updates via Home Assistant WebSocket -> SSE
+    let es: EventSource | null = null;
+    if (typeof EventSource !== "undefined") {
+      es = new EventSource("/api/chat/home/stream");
+      es.onopen = () => setSseConnected(true);
+      es.onerror = () => setSseConnected(false);
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "connected") {
+            setSseConnected(true);
+          } else if (msg.type === "state_changed" && msg.entity?.entity_id) {
+            setEntities((prev) => {
+              const idx = prev.findIndex((item) => item.entity_id === msg.entity.entity_id);
+              if (idx === -1) return [...prev, msg.entity];
+              const next = [...prev];
+              // Preserve last_motion on camera entities when HA sends camera state update
+              next[idx] = {
+                ...msg.entity,
+                last_motion: msg.entity.last_motion ?? prev[idx].last_motion ?? null
+              };
+              return next;
+            });
+          } else if (msg.type === "camera_motion" && msg.entity_id && msg.last_motion) {
+            setEntities((prev) =>
+              prev.map((item) =>
+                item.entity_id === msg.entity_id ? { ...item, last_motion: msg.last_motion } : item
+              )
+            );
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      };
+    }
+
+    // Slow 60s safety-net refresh (SSE handles real-time updates)
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") fetchStates(true);
-    }, 5000);
+    }, 60000);
     const onVisible = () => {
       if (document.visibilityState === "visible") fetchStates(true);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      if (es) es.close();
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
       pendingTimers.current.forEach((t) => window.clearTimeout(t));
     };
-  }, [fetchStates]);
+  }, [fetchStates, fetchFavorites]);
 
   const scheduleConfirmRefresh = useCallback((delayMs = 800) => {
     const t = window.setTimeout(() => {
@@ -365,21 +440,260 @@ export const HomeDashboard: React.FC = () => {
     }
   };
 
+  const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
+
+  const favoriteEntities = useMemo(() => {
+    const byId = new Map(entities.map((e) => [e.entity_id, e]));
+    return favorites
+      .map((id) => byId.get(id))
+      .filter((e): e is HomeEntity => Boolean(e && e.domain !== "climate" && e.domain !== "camera"));
+  }, [entities, favorites]);
+
   const modalEntity = useMemo(
     () => (modalEntityId ? entities.find((e) => e.entity_id === modalEntityId) || null : null),
     [modalEntityId, entities]
   );
 
-  return (
-    <main className={styles.container}>
-      <div className={styles.inner}>
-        <div className={styles.topBar}>
-          <div>
-            <h1 className={styles.heading}>Smart Home</h1>
-            <p className={styles.subtext}>
-              {entities.length} devices · {onCount} active
-            </p>
+  const renderDeviceCard = (e: HomeEntity, keyPrefix = "") => {
+    const isOn = isEntityActive(e);
+    const isUnavailable = e.state === "unavailable";
+    const isBusy = Boolean(busyIds[e.entity_id]);
+    const isFlashed = flashId === e.entity_id;
+    const isPinned = favoriteSet.has(e.entity_id);
+    const icon =
+      e.domain === "light"
+        ? "💡"
+        : e.domain === "switch"
+          ? "🔌"
+          : e.domain === "scene"
+            ? "✨"
+            : e.domain === "media_player"
+              ? "📺"
+              : e.domain === "vacuum"
+                ? "🤖"
+                : e.domain === "fan"
+                  ? "🌀"
+                  : "🏠";
+
+    const statusText = isFlashed && e.domain === "scene"
+      ? "Activated ✓"
+      : e.domain === "scene"
+        ? "Tap to run"
+        : e.domain === "light" && isOn && e.brightness_pct !== null
+          ? `On · ${e.brightness_pct}%`
+          : e.domain === "fan" && isOn && e.percentage !== null
+            ? `On · ${e.percentage}%`
+            : e.domain === "media_player" && e.media_title
+              ? `${e.state} · ${e.media_title}`
+              : e.state;
+
+    const fanSteps =
+      e.domain === "fan"
+        ? (e.percentage_step && e.percentage_step >= 20 && e.percentage_step <= 50
+            ? Array.from({ length: Math.round(100 / e.percentage_step) }, (_, idx) =>
+                Math.min(100, (idx + 1) * e.percentage_step!)
+              )
+            : [25, 50, 75, 100])
+        : [];
+
+    return (
+      <div
+        key={`${keyPrefix}${e.entity_id}`}
+        className={
+          styles.deviceCard +
+          (isOn ? " " + styles.deviceOn : "") +
+          (isUnavailable ? " " + styles.deviceUnavailable : "")
+        }
+      >
+        <button
+          type="button"
+          disabled={isUnavailable || isBusy}
+          onClick={() => handleCardAction(e)}
+          className={styles.deviceMainBtn}
+        >
+          <div className={styles.deviceTop}>
+            <span className={styles.deviceIcon}>{icon}</span>
+            <span className={styles.deviceTopRight}>
+              <span className={styles.deviceStateBadge + (isOn ? " " + styles.badgeOn : "")}>
+                {isBusy ? "Updating..." : statusText}
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                className={styles.pinBtn + (isPinned ? " " + styles.pinBtnActive : "")}
+                title={isPinned ? "Unpin from Favorites" : "Pin to Favorites"}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  toggleFavorite(e.entity_id);
+                }}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    toggleFavorite(e.entity_id);
+                  }
+                }}
+              >
+                {isPinned ? "★" : "☆"}
+              </span>
+              {e.domain === "light" && (e.supports_brightness || e.supports_color || e.supports_color_temp) && !isUnavailable && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  className={styles.moreBtn}
+                  title="Light controls"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    setModalEntityId(e.entity_id);
+                  }}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter" || ev.key === " ") {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      setModalEntityId(e.entity_id);
+                    }
+                  }}
+                >
+                  ⋯
+                </span>
+              )}
+            </span>
           </div>
+          <div className={styles.deviceName}>{e.name}</div>
+        </button>
+
+        {e.domain === "fan" && !isUnavailable && (
+          <div className={styles.fanSteps} role="group" aria-label={`${e.name} speed`}>
+            {fanSteps.map((pct) => {
+              const activeStep = isOn && e.percentage === pct;
+              return (
+                <button
+                  key={pct}
+                  type="button"
+                  disabled={isBusy}
+                  className={styles.stepPill + (activeStep ? " " + styles.stepPillActive : "")}
+                  onClick={() => callService("fan", "set_percentage", e.entity_id, { percentage: pct })}
+                >
+                  {pct}%
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {e.domain === "light" && e.supports_brightness && !isUnavailable && (
+          <div className={styles.sliderRow}>
+            <input
+              type="range"
+              min={1}
+              max={100}
+              value={isOn ? (e.brightness_pct ?? 100) : 0}
+              aria-label={`${e.name} brightness`}
+              className={styles.rangeSlider}
+              onChange={(ev) => {
+                const val = Number(ev.target.value);
+                setEntities((prev) =>
+                  prev.map((item) =>
+                    item.entity_id === e.entity_id ? { ...item, state: "on", brightness_pct: val } : item
+                  )
+                );
+              }}
+              onMouseUp={(ev) => {
+                const val = Number((ev.target as HTMLInputElement).value);
+                callService("light", "turn_on", e.entity_id, { brightness_pct: val });
+              }}
+              onTouchEnd={(ev) => {
+                const val = Number((ev.target as HTMLInputElement).value);
+                callService("light", "turn_on", e.entity_id, { brightness_pct: val });
+              }}
+            />
+          </div>
+        )}
+
+        {(() => {
+          const childSegments = segmentsByParent.get(e.entity_id);
+          if (!childSegments || childSegments.length === 0) return null;
+          const isSegOpen = Boolean(expandedSegments[e.entity_id]);
+          return (
+            <div className={styles.segmentsWrap}>
+              <button
+                type="button"
+                className={styles.segmentsToggle}
+                onClick={() =>
+                  setExpandedSegments((prev) => ({
+                    ...prev,
+                    [e.entity_id]: !prev[e.entity_id]
+                  }))
+                }
+              >
+                {childSegments.length} segments {isSegOpen ? "▾" : "▸"}
+              </button>
+              {isSegOpen && (
+                <div className={styles.segmentsGrid}>
+                  {childSegments.map((seg, idx) => {
+                    const segOn = seg.state === "on";
+                    return (
+                      <button
+                        key={seg.entity_id}
+                        type="button"
+                        title={seg.name}
+                        className={styles.segPill + (segOn ? " " + styles.segPillOn : "")}
+                        onClick={() => callService("light", segOn ? "turn_off" : "turn_on", seg.entity_id)}
+                      >
+                        S{idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {e.domain === "media_player" && e.volume_pct !== null && !isUnavailable && (
+          <div className={styles.sliderRow}>
+            <span className={styles.sliderIcon}>🔊</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={e.volume_pct}
+              aria-label={`${e.name} volume`}
+              className={styles.rangeSlider}
+              onChange={(ev) => {
+                const val = Number(ev.target.value);
+                setEntities((prev) =>
+                  prev.map((item) => (item.entity_id === e.entity_id ? { ...item, volume_pct: val } : item))
+                );
+              }}
+              onMouseUp={(ev) => {
+                const val = Number((ev.target as HTMLInputElement).value);
+                callService("media_player", "volume_set", e.entity_id, { volume_level: Number((val / 100).toFixed(2)) });
+              }}
+              onTouchEnd={(ev) => {
+                const val = Number((ev.target as HTMLInputElement).value);
+                callService("media_player", "volume_set", e.entity_id, { volume_level: Number((val / 100).toFixed(2)) });
+              }}
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className={styles.wrapper}>
+      <main className={styles.container}>
+        <div className={styles.inner}>
+          <div className={styles.topBar}>
+            <div>
+              <h1 className={styles.heading}>Smart Home</h1>
+              <p className={styles.subtext}>
+                {sseConnected && <span className={styles.liveSyncDot} title="Real-time WebSocket sync active" />}
+                {sseConnected ? "Live · " : ""}
+                {entities.length} devices · {onCount} active
+              </p>
+            </div>
           <div className={styles.topActions}>
             <input
               type="search"
@@ -500,32 +814,72 @@ export const HomeDashboard: React.FC = () => {
           ))}
         </div>
 
+        {filter === "all" && !search.trim() && favoriteEntities.length > 0 && (
+          <section className={styles.groupSection}>
+            <div className={styles.groupHeader}>
+              <div className={styles.groupTitleBtn}>
+                <span className={styles.groupTitle}>★ Favorites</span>
+                <span className={styles.groupCount}>{favoriteEntities.length}</span>
+              </div>
+            </div>
+            <div className={styles.deviceGrid}>
+              {favoriteEntities.map((e) => renderDeviceCard(e, "fav-"))}
+            </div>
+          </section>
+        )}
+
         {filter === "camera" ? (
           <div className={styles.cameraSection}>
             <div className={styles.cameraToolbar}>
-              <span className={styles.subtext}>
-                Live Google Nest WebRTC feeds ({cameras.length} cameras)
-              </span>
-              <button
-                type="button"
-                className={styles.refreshBtn}
-                onClick={() => setStreamAllCams((v) => !v)}
-              >
-                {streamAllCams ? "⏹ Stop All Streams" : "▶ Stream All"}
-              </button>
+              <div className={styles.groupToggle} role="group" aria-label="Camera view mode">
+                <button
+                  type="button"
+                  className={styles.groupBtn + (cameraView === "map" ? " " + styles.groupBtnActive : "")}
+                  onClick={() => {
+                    setCameraView("map");
+                    setStreamAllCams(false);
+                  }}
+                >
+                  🗺️ Map
+                </button>
+                <button
+                  type="button"
+                  className={styles.groupBtn + (cameraView === "grid" ? " " + styles.groupBtnActive : "")}
+                  onClick={() => setCameraView("grid")}
+                >
+                  ⊞ Grid
+                </button>
+              </div>
+              {cameraView === "grid" ? (
+                <button
+                  type="button"
+                  className={styles.refreshBtn}
+                  onClick={() => setStreamAllCams((v) => !v)}
+                >
+                  {streamAllCams ? "⏹ Stop All Streams" : "▶ Stream All"}
+                </button>
+              ) : (
+                <span className={styles.subtext}>
+                  {cameras.length} Nest cameras
+                </span>
+              )}
             </div>
-            <div className={styles.cameraGrid}>
-              {cameras.map((cam) => (
-                <CameraCard
-                  key={cam.entity_id}
-                  entityId={cam.entity_id}
-                  name={cam.name}
-                  area={cam.area}
-                  lastMotion={cam.last_motion}
-                  autoStart={streamAllCams}
-                />
-              ))}
-            </div>
+            {cameraView === "map" ? (
+              <CameraFloorplan cameras={cameras} />
+            ) : (
+              <div className={styles.cameraGrid}>
+                {cameras.map((cam) => (
+                  <CameraCard
+                    key={cam.entity_id}
+                    entityId={cam.entity_id}
+                    name={cam.name}
+                    area={cam.area}
+                    lastMotion={cam.last_motion}
+                    autoStart={streamAllCams}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         ) : loading && entities.length === 0 ? (
           <p className={styles.emptyState}>Connecting to Home Assistant...</p>
@@ -563,220 +917,7 @@ export const HomeDashboard: React.FC = () => {
 
                   {!isCollapsed && (
                     <div className={styles.deviceGrid}>
-                      {sec.items.map((e) => {
-                        const isOn = isEntityActive(e);
-                        const isUnavailable = e.state === "unavailable";
-                        const isBusy = Boolean(busyIds[e.entity_id]);
-                        const isFlashed = flashId === e.entity_id;
-                        const icon =
-                          e.domain === "light"
-                            ? "💡"
-                            : e.domain === "switch"
-                              ? "🔌"
-                              : e.domain === "scene"
-                                ? "✨"
-                                : e.domain === "media_player"
-                                  ? "📺"
-                                  : e.domain === "vacuum"
-                                    ? "🤖"
-                                    : e.domain === "fan"
-                                      ? "🌀"
-                                      : "🏠";
-
-                        const statusText = isFlashed && e.domain === "scene"
-                          ? "Activated ✓"
-                          : e.domain === "scene"
-                            ? "Tap to run"
-                            : e.domain === "light" && isOn && e.brightness_pct !== null
-                              ? `On · ${e.brightness_pct}%`
-                              : e.domain === "fan" && isOn && e.percentage !== null
-                                ? `On · ${e.percentage}%`
-                                : e.domain === "media_player" && e.media_title
-                                  ? `${e.state} · ${e.media_title}`
-                                  : e.state;
-
-                        const fanSteps =
-                          e.domain === "fan"
-                            ? (e.percentage_step && e.percentage_step >= 20 && e.percentage_step <= 50
-                                ? Array.from({ length: Math.round(100 / e.percentage_step) }, (_, idx) =>
-                                    Math.min(100, (idx + 1) * e.percentage_step!)
-                                  )
-                                : [25, 50, 75, 100])
-                            : [];
-
-                        return (
-                          <div
-                            key={e.entity_id}
-                            className={
-                              styles.deviceCard +
-                              (isOn ? " " + styles.deviceOn : "") +
-                              (isUnavailable ? " " + styles.deviceUnavailable : "")
-                            }
-                          >
-                            <button
-                              type="button"
-                              disabled={isUnavailable || isBusy}
-                              onClick={() => handleCardAction(e)}
-                              className={styles.deviceMainBtn}
-                            >
-                              <div className={styles.deviceTop}>
-                                <span className={styles.deviceIcon}>{icon}</span>
-                                <span className={styles.deviceTopRight}>
-                                  <span className={styles.deviceStateBadge + (isOn ? " " + styles.badgeOn : "")}>
-                                    {isBusy ? "Updating..." : statusText}
-                                  </span>
-                                  {e.domain === "light" && (e.supports_brightness || e.supports_color || e.supports_color_temp) && !isUnavailable && (
-                                    <span
-                                      role="button"
-                                      tabIndex={0}
-                                      className={styles.moreBtn}
-                                      title="Light controls"
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        setModalEntityId(e.entity_id);
-                                      }}
-                                      onKeyDown={(ev) => {
-                                        if (ev.key === "Enter" || ev.key === " ") {
-                                          ev.preventDefault();
-                                          ev.stopPropagation();
-                                          setModalEntityId(e.entity_id);
-                                        }
-                                      }}
-                                    >
-                                      ⋯
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                              <div className={styles.deviceName}>{e.name}</div>
-                            </button>
-
-                            {e.domain === "fan" && !isUnavailable && (
-                              <div className={styles.fanSteps} role="group" aria-label={`${e.name} speed`}>
-                                {fanSteps.map((pct) => {
-                                  const activeStep = isOn && e.percentage === pct;
-                                  return (
-                                    <button
-                                      key={pct}
-                                      type="button"
-                                      disabled={isBusy}
-                                      className={styles.stepPill + (activeStep ? " " + styles.stepPillActive : "")}
-                                      onClick={() =>
-                                        callService("fan", "set_percentage", e.entity_id, { percentage: pct })
-                                      }
-                                    >
-                                      {pct}%
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            {e.domain === "light" && e.supports_brightness && !isUnavailable && (
-                              <div className={styles.sliderRow}>
-                                <input
-                                  type="range"
-                                  min={1}
-                                  max={100}
-                                  value={isOn ? (e.brightness_pct ?? 100) : 0}
-                                  aria-label={`${e.name} brightness`}
-                                  className={styles.rangeSlider}
-                                  onChange={(ev) => {
-                                    const val = Number(ev.target.value);
-                                    setEntities((prev) =>
-                                      prev.map((item) =>
-                                        item.entity_id === e.entity_id
-                                          ? { ...item, state: "on", brightness_pct: val }
-                                          : item
-                                      )
-                                    );
-                                  }}
-                                  onMouseUp={(ev) => {
-                                    const val = Number((ev.target as HTMLInputElement).value);
-                                    callService("light", "turn_on", e.entity_id, { brightness_pct: val });
-                                  }}
-                                  onTouchEnd={(ev) => {
-                                    const val = Number((ev.target as HTMLInputElement).value);
-                                    callService("light", "turn_on", e.entity_id, { brightness_pct: val });
-                                  }}
-                                />
-                              </div>
-                            )}
-
-                            {(() => {
-                              const childSegments = segmentsByParent.get(e.entity_id);
-                              if (!childSegments || childSegments.length === 0) return null;
-                              const isSegOpen = Boolean(expandedSegments[e.entity_id]);
-                              return (
-                                <div className={styles.segmentsWrap}>
-                                  <button
-                                    type="button"
-                                    className={styles.segmentsToggle}
-                                    onClick={() =>
-                                      setExpandedSegments((prev) => ({
-                                        ...prev,
-                                        [e.entity_id]: !prev[e.entity_id]
-                                      }))
-                                    }
-                                  >
-                                    {childSegments.length} segments {isSegOpen ? "▾" : "▸"}
-                                  </button>
-                                  {isSegOpen && (
-                                    <div className={styles.segmentsGrid}>
-                                      {childSegments.map((seg, idx) => {
-                                        const segOn = seg.state === "on";
-                                        return (
-                                          <button
-                                            key={seg.entity_id}
-                                            type="button"
-                                            title={seg.name}
-                                            className={styles.segPill + (segOn ? " " + styles.segPillOn : "")}
-                                            onClick={() =>
-                                              callService("light", segOn ? "turn_off" : "turn_on", seg.entity_id)
-                                            }
-                                          >
-                                            S{idx + 1}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })()}
-
-                            {e.domain === "media_player" && e.volume_pct !== null && !isUnavailable && (
-                              <div className={styles.sliderRow}>
-                                <span className={styles.sliderIcon}>🔊</span>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={100}
-                                  value={e.volume_pct}
-                                  aria-label={`${e.name} volume`}
-                                  className={styles.rangeSlider}
-                                  onChange={(ev) => {
-                                    const val = Number(ev.target.value);
-                                    setEntities((prev) =>
-                                      prev.map((item) =>
-                                        item.entity_id === e.entity_id ? { ...item, volume_pct: val } : item
-                                      )
-                                    );
-                                  }}
-                                  onMouseUp={(ev) => {
-                                    const val = Number((ev.target as HTMLInputElement).value);
-                                    callService("media_player", "volume_set", e.entity_id, { volume_level: Number((val / 100).toFixed(2)) });
-                                  }}
-                                  onTouchEnd={(ev) => {
-                                    const val = Number((ev.target as HTMLInputElement).value);
-                                    callService("media_player", "volume_set", e.entity_id, { volume_level: Number((val / 100).toFixed(2)) });
-                                  }}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {sec.items.map((e) => renderDeviceCard(e))}
                     </div>
                   )}
                 </section>
@@ -795,6 +936,9 @@ export const HomeDashboard: React.FC = () => {
           onClose={() => setModalEntityId(null)}
         />
       )}
-    </main>
+      </main>
+
+      {homeCommand && <HomeCommandDrawer {...homeCommand} />}
+    </div>
   );
 };

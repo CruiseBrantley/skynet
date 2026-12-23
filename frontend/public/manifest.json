@@ -1,16 +1,16 @@
 {
-  "name": "Skynet AI Interface",
+  "name": "Skynet Home & AI",
   "short_name": "Skynet",
-  "description": "Real-time agentic AI interface and mission control",
-  "start_url": "./",
-  "scope": "./",
+  "description": "Smart home dashboard and Skynet AI assistant",
+  "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "orientation": "portrait-primary",
-  "background_color": "#0f1117",
-  "theme_color": "#161b22",
+  "orientation": "any",
+  "background_color": "#131314",
+  "theme_color": "#131314",
   "icons": [
     {
-      "src": "./icon.svg",
+      "src": "/icon.svg",
       "sizes": "512x512",
       "type": "image/svg+xml",
       "purpose": "any maskable"

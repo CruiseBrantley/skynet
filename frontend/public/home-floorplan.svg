@@ -1,0 +1,200 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 800" width="720" height="800" role="img" aria-label="Home floor plan and lot layout">
+  <defs>
+    <pattern id="bpGrid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.85" fill="#262b36" opacity="0.55" />
+    </pattern>
+    <linearGradient id="yardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111815" />
+      <stop offset="100%" stop-color="#12151a" />
+    </linearGradient>
+    <linearGradient id="drivewayGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c2028" />
+      <stop offset="100%" stop-color="#15181e" />
+    </linearGradient>
+    <filter id="houseShadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.45" />
+    </filter>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect width="720" height="800" fill="#101216" rx="16" />
+  <rect width="720" height="800" fill="url(#bpGrid)" rx="16" />
+
+  <!-- Lot / Yard area (60' wide scaled at 11px/ft = 660px) -->
+  <rect x="30" y="24" width="660" height="752" rx="10" fill="url(#yardGrad)" stroke="#232833" stroke-width="1.2" />
+
+  <!-- Backyard subtle lawn zone -->
+  <rect x="31" y="25" width="658" height="412" rx="9" fill="#141e19" opacity="0.48" />
+  <text x="245" y="108" fill="#4f6659" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" letter-spacing="3.5" text-anchor="middle">BACKYARD</text>
+
+  <!-- Fenced perimeter (left side, rear, right side, returning to house sides at y=437) -->
+  <g stroke="#6b5c49" stroke-width="2.4" stroke-dasharray="8 5" fill="none" stroke-linecap="round">
+    <path d="M 30 437 L 30 24 L 690 24 L 690 437 L 602 437" />
+  </g>
+  <!-- Left Side Fence + Wooden Gate next to Garage -->
+  <line x1="30" y1="437" x2="52" y2="437" stroke="#6b5c49" stroke-width="2.6" stroke-linecap="round" />
+  <line x1="92" y1="437" x2="118" y2="437" stroke="#6b5c49" stroke-width="2.6" stroke-linecap="round" />
+  <!-- Gate leaf swing indicator -->
+  <line x1="52" y1="437" x2="82" y2="412" stroke="#c89d66" stroke-width="2.2" stroke-linecap="round" />
+  <path d="M 92 437 A 40 40 0 0 0 82 412" fill="none" stroke="#c89d66" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.7" />
+  <text x="72" y="458" fill="#a88b64" font-family="system-ui, -apple-system, sans-serif" font-size="9.5" font-weight="600" letter-spacing="1.4" text-anchor="middle">GATE</text>
+
+  <!-- Driveway & Front Walkway (Garage width 20' = 220px) -->
+  <rect x="128" y="664" width="200" height="112" fill="url(#drivewayGrad)" stroke="#2c3240" stroke-width="1.2" />
+  <line x1="228" y1="666" x2="228" y2="774" stroke="#252a35" stroke-width="1" stroke-dasharray="6 6" />
+  <text x="228" y="726" fill="#5b6476" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600" letter-spacing="3" text-anchor="middle">DRIVEWAY</text>
+
+  <!-- Front walkway from Covered Porch -->
+  <path d="M 352 664 L 388 664 L 388 726 L 328 726 L 328 698 L 352 698 Z" fill="#1b1f27" stroke="#2c3240" stroke-width="1.1" />
+
+  <!-- Covered Patio (13'-6" x 10'-0" = 158 x 110 px, Rear Top-Right behind Kitchen) -->
+  <g>
+    <rect x="444" y="70" width="158" height="110" rx="3" fill="#1a1f27" stroke="#3c4454" stroke-width="1.8" />
+    <rect x="452" y="78" width="142" height="94" fill="none" stroke="#2b313e" stroke-width="1" stroke-dasharray="4 4" />
+    <rect x="444" y="70" width="7" height="7" fill="#5e687c" />
+    <rect x="595" y="70" width="7" height="7" fill="#5e687c" />
+    <text x="523" y="128" fill="#778296" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600" letter-spacing="1.8" text-anchor="middle">COVERED PATIO</text>
+  </g>
+
+  <!-- MAIN HOUSE STRUCTURE (True-to-scale 44' x 44' = 484 x 484 px, x:118..602, y:180..664) -->
+  <g filter="url(#houseShadow)">
+    <path d="M 118 180
+             L 332 180 L 332 162 L 384 162 L 384 180
+             L 602 180
+             L 602 622 L 538 622 L 538 664
+             L 402 664 L 402 588 L 338 588 L 338 664
+             L 118 664 Z"
+          fill="#171a20" stroke="#5a6478" stroke-width="3" stroke-linejoin="round" />
+  </g>
+
+  <!-- Room subtle zone fills -->
+  <g>
+    <!-- Master Bedroom (13'-6" x 12'-0") -->
+    <rect x="120" y="182" width="147" height="130" fill="#1a1e26" />
+    <!-- Living Room (16'-1" x 17'-6") -->
+    <rect x="267" y="182" width="177" height="190" fill="#1c212b" />
+    <!-- Kitchen (12'-10" x 19'-8") -->
+    <rect x="444" y="182" width="156" height="214" fill="#1b2029" />
+    <!-- Bath 1 & WIC 1 (11'-4" deep) -->
+    <rect x="120" y="312" width="147" height="125" fill="#171b22" />
+    <!-- Laundry (6'-2" x 5'-10") -->
+    <rect x="267" y="372" width="71" height="65" fill="#171b22" />
+    <!-- Entry Hallway (5'-7" x 15'-10") -->
+    <rect x="338" y="372" width="64" height="216" fill="#1c212b" />
+    <!-- Bath 2 (6'-0" x 9'-4") -->
+    <rect x="402" y="372" width="68" height="104" fill="#171b22" />
+    <!-- Hallway & Coat Closet -->
+    <rect x="402" y="476" width="68" height="68" fill="#1c212b" />
+    <!-- Guest Bed (Bedroom 3, 11'-0" x 11'-0", middle-right) -->
+    <rect x="470" y="396" width="130" height="148" fill="#1a1e26" />
+    <!-- Garage (20'-0" x 20'-8", bottom-left) -->
+    <rect x="120" y="437" width="218" height="225" fill="#15181e" />
+    <!-- Covered Porch (5'-8" x 5'-10", bottom-center) -->
+    <rect x="338" y="588" width="64" height="76" fill="#1a1f27" stroke="#3a4252" stroke-width="1.5" />
+    <!-- Office (Bedroom 2, 12'-0" x 11'-0", bottom-right + closet bump-out) -->
+    <rect x="402" y="544" width="136" height="118" fill="#1a1e26" />
+    <rect x="538" y="544" width="62" height="76" fill="#171b22" />
+  </g>
+
+  <!-- Subtle furniture & architectural fixtures for orientation -->
+  <g fill="none" stroke="#2c3342" stroke-width="1.2">
+    <!-- Master bed -->
+    <rect x="128" y="214" width="64" height="64" rx="4" fill="#1f2530" />
+    <rect x="128" y="194" width="16" height="15" rx="2" />
+    <rect x="128" y="283" width="16" height="15" rx="2" />
+
+    <!-- Living Room fireplace + sofa + loveseat -->
+    <rect x="338" y="166" width="40" height="12" rx="2" fill="#262c38" stroke="#475064" />
+    <rect x="312" y="302" width="76" height="24" rx="4" fill="#1f2530" />
+    <rect x="396" y="232" width="24" height="62" rx="4" fill="#1f2530" />
+    <rect x="332" y="250" width="42" height="32" rx="3" />
+
+    <!-- Kitchen island, counters, sink & range -->
+    <rect x="506" y="274" width="32" height="48" rx="4" fill="#212733" stroke="#3b4354" />
+    <rect x="446" y="282" width="24" height="84" fill="#1f2530" />
+    <rect x="572" y="278" width="28" height="68" fill="#1f2530" />
+    <circle cx="581" cy="302" r="3.6" />
+    <circle cx="591" cy="302" r="3.6" />
+    <circle cx="581" cy="315" r="3.6" />
+    <circle cx="591" cy="315" r="3.6" />
+
+    <!-- Garage 2-car bay outlines (true 20' x 20'-8" proportions) -->
+    <rect x="138" y="486" width="78" height="148" rx="16" stroke-dasharray="5 5" opacity="0.65" />
+    <rect x="240" y="486" width="78" height="148" rx="16" stroke-dasharray="5 5" opacity="0.65" />
+
+    <!-- Guest Bed (Bedroom 3) -->
+    <rect x="536" y="452" width="56" height="58" rx="4" fill="#1f2530" />
+
+    <!-- Office Desk (Bedroom 2) -->
+    <rect x="440" y="610" width="60" height="42" rx="3" fill="#1f2530" />
+  </g>
+
+  <!-- Interior Walls -->
+  <g stroke="#444d60" stroke-width="2.2" fill="none" stroke-linecap="square">
+    <!-- Master / Living & Bath1 / Laundry vertical divider -->
+    <line x1="267" y1="180" x2="267" y2="437" />
+    <!-- Master / Bath1+WIC divider -->
+    <line x1="118" y1="312" x2="267" y2="312" />
+    <!-- WIC 1 walls -->
+    <line x1="185" y1="312" x2="185" y2="367" />
+    <line x1="185" y1="367" x2="267" y2="367" />
+    <!-- Toilet alcove -->
+    <line x1="230" y1="367" x2="230" y2="437" />
+    <!-- Laundry top & right walls -->
+    <line x1="267" y1="372" x2="338" y2="372" />
+    <line x1="338" y1="372" x2="338" y2="437" />
+    <!-- Garage top wall -->
+    <line x1="118" y1="437" x2="338" y2="437" />
+    <!-- Living / Kitchen divider -->
+    <line x1="444" y1="180" x2="444" y2="372" />
+    <!-- Bath 2 walls -->
+    <line x1="402" y1="372" x2="470" y2="372" />
+    <line x1="402" y1="372" x2="402" y2="544" />
+    <line x1="470" y1="372" x2="470" y2="544" />
+    <line x1="402" y1="476" x2="470" y2="476" />
+    <!-- Kitchen / Guest Bed closet & room dividers -->
+    <line x1="470" y1="396" x2="602" y2="396" />
+    <line x1="470" y1="422" x2="602" y2="422" />
+    <!-- Guest Bed / Office divider -->
+    <line x1="402" y1="544" x2="602" y2="544" />
+    <!-- Office right closet divider -->
+    <line x1="538" y1="544" x2="538" y2="622" />
+  </g>
+
+  <!-- Exterior Windows & Doors (subtle architectural cyan-slate highlights) -->
+  <g stroke="#6884b5" stroke-width="3" stroke-linecap="round">
+    <!-- Rear windows -->
+    <line x1="142" y1="180" x2="232" y2="180" />
+    <line x1="286" y1="180" x2="318" y2="180" />
+    <line x1="398" y1="180" x2="428" y2="180" />
+    <!-- Sliding glass patio door -->
+    <line x1="486" y1="180" x2="558" y2="180" stroke="#7aa2f7" stroke-width="3.4" />
+    <!-- Right side windows -->
+    <line x1="602" y1="224" x2="602" y2="256" />
+    <line x1="602" y1="464" x2="602" y2="500" />
+    <!-- Front arched window (Office) -->
+    <line x1="444" y1="664" x2="498" y2="664" />
+  </g>
+  <!-- Garage overhead door & Front Door -->
+  <line x1="136" y1="664" x2="320" y2="664" stroke="#7b879e" stroke-width="4" stroke-dasharray="14 4" />
+  <line x1="354" y1="588" x2="386" y2="588" stroke="#8ab4f8" stroke-width="3.5" />
+
+  <!-- Room Labels -->
+  <g fill="#8c97ab" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600" letter-spacing="1.3" text-anchor="middle">
+    <text x="194" y="250">MASTER BED</text>
+    <text x="355" y="276">LIVING ROOM</text>
+    <text x="522" y="254">KITCHEN</text>
+    <text x="152" y="382" font-size="9" fill="#6f7a8d">BATH 1</text>
+    <text x="226" y="344" font-size="8.5" fill="#6f7a8d">WIC</text>
+    <text x="302" y="408" font-size="8.5" fill="#6f7a8d">LAUNDRY</text>
+    <text x="370" y="486" font-size="9" fill="#7a8599">ENTRY</text>
+    <text x="436" y="428" font-size="8.5" fill="#6f7a8d">BATH 2</text>
+    <text x="536" y="486">GUEST BED</text>
+    <text x="228" y="556" font-size="12">GARAGE</text>
+    <text x="370" y="630" font-size="9" fill="#7a8599">PORCH</text>
+    <text x="470" y="596">OFFICE</text>
+  </g>
+
+  <!-- Subtle orientation footer -->
+  <text x="505" y="726" fill="#464f60" font-family="system-ui, -apple-system, sans-serif" font-size="10" font-weight="600" letter-spacing="2.5" text-anchor="middle">FRONT YARD</text>
+</svg>

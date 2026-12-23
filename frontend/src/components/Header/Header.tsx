@@ -200,20 +200,20 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === "chat"}
-                className={styles.tabBtn + (activeTab === "chat" ? " " + styles.tabBtnActive : "")}
-                onClick={() => onSelectTab("chat")}
-              >
-                Chat
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={activeTab === "home"}
                 className={styles.tabBtn + (activeTab === "home" ? " " + styles.tabBtnActive : "")}
                 onClick={() => onSelectTab("home")}
               >
                 🏠 Home
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "chat"}
+                className={styles.tabBtn + (activeTab === "chat" ? " " + styles.tabBtnActive : "")}
+                onClick={() => onSelectTab("chat")}
+              >
+                Chat
               </button>
             </div>
           )}

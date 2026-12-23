@@ -654,6 +654,28 @@ describe('System1Gatekeeper (Real-time System 1 Sentry)', () => {
       expect(state).toContain('[RECENT CONTEXT]:')
       expect(state).toContain('[LATEST MESSAGE TO EVALUATE]:\n[sirian]: You call that doing a trick?')
     })
+
+    test('combines split interject/insight reply probabilities and allows simultaneous reaction', async () => {
+      const msg = {
+        author: { bot: false, id: 'user1' },
+        guildId: 'g1',
+        guild: {},
+        channel: { id: 'c1', name: 'general' },
+        content: 'Wait what time does the patch drop LMAOOO'
+      }
+
+      jest.spyOn(gatekeeper.client, 'systemOne').mockResolvedValueOnce({
+        answers: {
+          reply: { probabilities: { interject: 0.52, insight: 0.43, ignore: 0.05 } },
+          reaction: { noul: 0.91 }
+        }
+      })
+
+      const res = await gatekeeper.evaluateMessage(msg, mockClient, {})
+      expect(res).toMatchObject({ action: 'interject+react', actions: ['interject', 'react'] })
+      expect(res.interjectProb).toBeCloseTo(0.95, 5)
+      expect(res.reactionProb).toBeCloseTo(0.91, 5)
+    })
   })
 })
 

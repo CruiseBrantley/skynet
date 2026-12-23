@@ -687,7 +687,6 @@ Reason: Recording health check timestamp for diagnostics.`
         messages,
         ...(tools.length > 0 ? { tools } : {}),
         options: {
-          num_ctx: parseInt(process.env.OLLAMA_NUM_CTX, 10) || 65536,
           temperature: 0.3
         }
       }, null, { allowCloudFallback: false })
