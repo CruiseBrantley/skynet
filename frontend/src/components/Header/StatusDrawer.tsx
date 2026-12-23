@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import styles from "./StatusDrawer.module.css";
 
 export interface BotNodeStatus {
@@ -6,6 +6,8 @@ export interface BotNodeStatus {
   name: string;
   model: string;
   online: boolean;
+  warm?: boolean | null;
+  status?: "ready" | "cold" | "offline";
 }
 
 export interface BackgroundTaskItem {
@@ -73,6 +75,25 @@ function formatNextRun(ts?: number | null): string {
 }
 
 export const StatusDrawer: React.FC<StatusDrawerProps> = ({ status, loading, onRefresh, onClose }) => {
+  const [warmingId, setWarmingId] = useState<string | null>(null);
+
+  const handleWarmup = async (nodeId: string) => {
+    setWarmingId(nodeId);
+    try {
+      await fetch("/api/chat/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ nodeId })
+      });
+      onRefresh();
+    } catch {
+      // ignore network error; refresh will reflect real status
+    } finally {
+      setWarmingId(null);
+    }
+  };
+
   return (
     <div className={styles.drawer} role="region" aria-label="Skynet Live Status">
       <div className={styles.drawerInner}>
@@ -102,15 +123,38 @@ export const StatusDrawer: React.FC<StatusDrawerProps> = ({ status, loading, onR
             <section className={styles.card}>
               <h3 className={styles.sectionTitle}>Homelab Nodes</h3>
               <ul className={styles.list}>
-                {status.nodes.map((node) => (
-                  <li key={node.id} className={styles.nodeRow}>
-                    <span className={styles.nodeName}>
-                      <span className={styles.dot + " " + (node.online ? styles.dotGreen : styles.dotRed)} />
-                      {node.name}
-                    </span>
-                    <span className={styles.nodeModel}>{node.model}</span>
-                  </li>
-                ))}
+                {status.nodes.map((node) => {
+                  const nodeState = node.status || (node.online ? "ready" : "offline");
+                  const dotClass =
+                    nodeState === "ready"
+                      ? styles.dotGreen
+                      : nodeState === "cold"
+                        ? styles.dotAmber
+                        : styles.dotRed;
+                  const isWarming = warmingId === node.id;
+                  return (
+                    <li key={node.id} className={styles.nodeRow}>
+                      <span className={styles.nodeName}>
+                        <span className={styles.dot + " " + dotClass} title={nodeState} />
+                        {node.name}
+                      </span>
+                      <span className={styles.nodeRight}>
+                        {nodeState === "cold" && (
+                          <button
+                            type="button"
+                            className={styles.warmBtn}
+                            onClick={() => handleWarmup(node.id)}
+                            disabled={isWarming}
+                            title="Load model into VRAM now"
+                          >
+                            {isWarming ? "Warming..." : "Cold · Warm"}
+                          </button>
+                        )}
+                        <span className={styles.nodeModel}>{node.model}</span>
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
               <div className={styles.voiceRow}>
                 <span>Voice: {status.voice.tts}</span>

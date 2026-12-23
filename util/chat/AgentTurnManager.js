@@ -818,6 +818,9 @@ class AgentTurnManager {
       'music', 'google_calendar', 'fetch_messages', 'send_gif',
       'add_reaction', 'send_poll', 'get_twitch_status', 'animelist', 'speak'
     ])
+    if (isOwner && process.env.HOME_ASSISTANT_TOKEN) {
+      CORE_TOOL_NAMES.add('home_assistant')
+    }
     const TOOL_CATEGORIES = {
       code: new Set([
         'inspect_codebase', 'host_edit_file', 'run_code', 'manage_mcp', 'host_exec', 'host_read_file', 'host_write_file', 'read_system_file',

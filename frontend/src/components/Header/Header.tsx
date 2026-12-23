@@ -12,6 +12,8 @@ interface HeaderProps {
   onToggleVoice?: () => void;
   isSpeaking?: boolean;
   onStopSpeaking?: () => void;
+  activeTab?: "chat" | "home";
+  onSelectTab?: (tab: "chat" | "home") => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -22,7 +24,9 @@ export const Header: React.FC<HeaderProps> = ({
   voiceEnabled = false,
   onToggleVoice,
   isSpeaking = false,
-  onStopSpeaking
+  onStopSpeaking,
+  activeTab = "chat",
+  onSelectTab
 }) => {
   const [dmState, setDmState] = useState<{
     status: "idle" | "input" | "requesting" | "pending" | "denied" | "expired" | "error";
@@ -191,6 +195,28 @@ export const Header: React.FC<HeaderProps> = ({
             />
             <span>{statusLabel}</span>
           </button>
+          {user?.isOwner && onSelectTab && (
+            <div className={styles.tabSwitcher} role="tablist" aria-label="Workspace view">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "chat"}
+                className={styles.tabBtn + (activeTab === "chat" ? " " + styles.tabBtnActive : "")}
+                onClick={() => onSelectTab("chat")}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "home"}
+                className={styles.tabBtn + (activeTab === "home" ? " " + styles.tabBtnActive : "")}
+                onClick={() => onSelectTab("home")}
+              >
+                🏠 Home
+              </button>
+            </div>
+          )}
         </div>
 
         <div className={styles.authGroup}>

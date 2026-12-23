@@ -670,17 +670,37 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       ? { ...payload.options, num_ctx: Math.min(payload.options.num_ctx || secondaryMaxCtx, secondaryMaxCtx) }
       : { num_ctx: secondaryMaxCtx }
 
-    // Guard against HTTP 400 context-overflow on the secondary 9B node by trimming old middle turns
+    // Guard against HTTP 400 context-overflow on the secondary 9B node by budgeting tools + system + recent turns
     let trimmedMessages = payload.messages
-    if (Array.isArray(payload.messages) && payload.messages.length > 8) {
-      const MAX_SECONDARY_PROMPT_CHARS = 36000
-      const totalChars = payload.messages.reduce((sum, m) => sum + String(m?.content || '').length, 0)
-      if (totalChars > MAX_SECONDARY_PROMPT_CHARS) {
+    if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+      const totalBudgetChars = Math.floor(secondaryMaxCtx * 2.4)
+      const toolsChars = Array.isArray(payload.tools) ? JSON.stringify(payload.tools).length : 0
+      const msgChars = payload.messages.reduce((sum, m) => sum + String(m?.content || '').length + (m?.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0)
+
+      if (msgChars + toolsChars > totalBudgetChars) {
         const sysMsgs = payload.messages.filter(m => m.role === 'system')
         const nonSys = payload.messages.filter(m => m.role !== 'system')
-        const keptTail = nonSys.slice(-6)
+        const sysChars = sysMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0)
+        const remainingBudget = Math.max(2000, totalBudgetChars - toolsChars - sysChars)
+
+        const keptTail = []
+        let used = 0
+        for (let i = nonSys.length - 1; i >= 0; i--) {
+          const orig = nonSys[i]
+          let msg = orig
+          let len = String(msg?.content || '').length + (msg?.tool_calls ? JSON.stringify(msg.tool_calls).length : 0)
+          // Truncate giant historical tool payloads if they would crowd out the recent conversation
+          if (msg.role === 'tool' && len > 3500 && i < nonSys.length - 1) {
+            msg = { ...msg, content: String(msg.content).slice(0, 3500) + '\n...[truncated for secondary 16k ctx]' }
+            len = msg.content.length
+          }
+          if (keptTail.length > 0 && used + len > remainingBudget) break
+          keptTail.unshift(msg)
+          used += len
+        }
+
         trimmedMessages = [...sysMsgs, ...keptTail]
-        logger.info(`querySecondaryRemote: Trimmed conversation from ${payload.messages.length} to ${trimmedMessages.length} messages to fit ${secondaryMaxCtx} ctx.`)
+        logger.info(`querySecondaryRemote: Trimmed conversation from ${payload.messages.length} to ${trimmedMessages.length} messages (tools=${toolsChars}c, msgs=${used + sysChars}c, budget=${totalBudgetChars}c) to fit ${secondaryMaxCtx} ctx.`)
       }
     }
 
@@ -689,7 +709,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       ...(trimmedMessages ? { messages: trimmedMessages } : {}),
       model: secondaryModel,
       stream: isStream,
-      keep_alive: payload.keep_alive || '5m',
+      keep_alive: payload.keep_alive || process.env.OLLAMA_SECONDARY_KEEP_ALIVE || '15m',
       options: cappedOptions
     }
     const abortController = new AbortController()
@@ -866,11 +886,12 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
   try {
     const isStream = typeof onToken === 'function'
     const remoteAbort = new AbortController()
+    const primaryKeepAlive = payload.keep_alive || process.env.OLLAMA_REMOTE_KEEP_ALIVE || '30m'
     let response
     try {
       response = await axios.post(
         remoteUrl,
-        { ...payload, model: remoteModel, stream: isStream },
+        { ...payload, model: remoteModel, stream: isStream, keep_alive: primaryKeepAlive },
         {
           timeout: isStream ? ollamaTtftMs : timeoutMs,
           ...(isStream ? { responseType: 'stream', signal: remoteAbort.signal } : {})
@@ -885,7 +906,7 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
         const retryAbort = new AbortController()
         response = await axios.post(
           remoteUrl,
-          { ...payload, model: remoteModel, stream: isStream },
+          { ...payload, model: remoteModel, stream: isStream, keep_alive: primaryKeepAlive },
           {
             timeout: isStream ? ollamaTtftMs : timeoutMs,
             ...(isStream ? { responseType: 'stream', signal: retryAbort.signal } : {})

@@ -194,6 +194,7 @@ function setupServer (coreOrBot, database) {
   if (typeof express.static === 'function') {
     server.use(express.static(publicDir))
     server.use('/chat', express.static(publicDir))
+    server.use('/home', express.static(publicDir))
   }
 
   // Localhost-only internal runtime status endpoint (used by scripts/safe-restart.js to wait for idle)
@@ -273,6 +274,361 @@ function setupServer (coreOrBot, database) {
       recentTasks,
       scheduledTasks
     })
+  })
+
+  // On-demand GPU model pre-warm endpoint (POST /api/chat/warmup)
+  server.post('/api/chat/warmup', async (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required to warm up models.' })
+    const nodeId = String(req.body?.nodeId || 'primary').trim()
+    const nodeHealth = require('../util/nodeHealth')
+    const result = await nodeHealth.warmNode(nodeId)
+    return res.status(result.ok ? 200 : 502).json(result)
+  })
+
+  // Owner-only Smart Home Dashboard API (proxied under /api/chat/home/*)
+  const HOME_DASHBOARD_DOMAINS = new Set(['climate', 'light', 'switch', 'scene', 'fan', 'vacuum', 'media_player', 'cover', 'lock', 'camera'])
+  let homeAreaCache = { fetchedAt: 0, map: {}, hidden: new Set() }
+
+  async function getHomeMeta (axios, baseUrl, token) {
+    const now = Date.now()
+    if (now - homeAreaCache.fetchedAt < 5 * 60 * 1000 && Object.keys(homeAreaCache.map).length > 0) {
+      return homeAreaCache
+    }
+    const map = { ...homeAreaCache.map }
+    const hidden = new Set()
+    try {
+      const tpl = '{% set ns = namespace(items=[]) %}{% for s in states %}{% set a = area_name(s.entity_id) %}{% if a %}{% set ns.items = ns.items + [(s.entity_id ~ "|" ~ a)] %}{% endif %}{% endfor %}{{ ns.items | join("\n") }}'
+      const [tplRes, regList] = await Promise.all([
+        axios.post(
+          `${baseUrl}/api/template`,
+          { template: tpl },
+          { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, timeout: 4000 }
+        ).catch(() => null),
+        haWsCall(baseUrl, token, () => ({ type: 'config/entity_registry/list' }), { timeoutMs: 4000 }).catch(() => null)
+      ])
+      if (tplRes?.data) {
+        for (const k of Object.keys(map)) delete map[k]
+        for (const line of String(tplRes.data).split('\n')) {
+          const idx = line.indexOf('|')
+          if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+        }
+      }
+      if (Array.isArray(regList)) {
+        for (const entry of regList) {
+          if (entry && entry.entity_id && (entry.hidden_by || entry.disabled_by)) {
+            hidden.add(entry.entity_id)
+          }
+        }
+      }
+      homeAreaCache = { fetchedAt: now, map, hidden }
+      return homeAreaCache
+    } catch (_) {
+      return homeAreaCache
+    }
+  }
+
+  server.get(['/api/chat/home/states', '/api/home/states'], async (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+
+    const baseUrl = (process.env.HOME_ASSISTANT_URL || '').trim().replace(/\/+$/, '')
+    const token = (process.env.HOME_ASSISTANT_TOKEN || '').trim()
+    if (!baseUrl || !token) {
+      return res.status(503).json({ error: 'Home Assistant is not configured.' })
+    }
+
+    try {
+      const axios = require('axios')
+      const [haRes, meta] = await Promise.all([
+        axios.get(`${baseUrl}/api/states`, {
+          headers: { Authorization: `Bearer ${token}` },
+          timeout: 6000
+        }),
+        getHomeMeta(axios, baseUrl, token)
+      ])
+      const areaMap = meta.map || {}
+      const hiddenSet = meta.hidden || new Set()
+      const rawStates = Array.isArray(haRes.data) ? haRes.data : []
+      // Map event.<slug>_motion -> ISO timestamp for camera Last Motion badges
+      const motionByCamSlug = {}
+      for (const s of rawStates) {
+        const eid = String(s.entity_id || '')
+        if (eid.startsWith('event.') && eid.endsWith('_motion')) {
+          const slug = eid.slice(6, -7)
+          if (s.state && s.state !== 'unknown' && s.state !== 'unavailable') {
+            motionByCamSlug[slug] = String(s.state)
+          }
+        }
+      }
+      const entities = rawStates
+        .filter(s => {
+          const eid = String(s.entity_id || '')
+          if (hiddenSet.has(eid)) return false
+          return HOME_DASHBOARD_DOMAINS.has(eid.split('.')[0])
+        })
+        .map(s => {
+          const eid = String(s.entity_id || '')
+          const domain = eid.split('.')[0]
+          const a = s.attributes || {}
+          const colorModes = Array.isArray(a.supported_color_modes) ? a.supported_color_modes : []
+          const supportsBrightness = domain === 'light' && colorModes.some(m => m && m !== 'onoff' && m !== 'unknown')
+          const supportsColorTemp = domain === 'light' && colorModes.includes('color_temp')
+          const supportsColor = domain === 'light' && colorModes.some(m => ['rgb', 'rgbw', 'rgbww', 'hs', 'xy'].includes(m))
+          const camSlug = domain === 'camera' ? eid.slice(7) : null
+          const cleanName = String(a.friendly_name || eid)
+            .replace(/\b(.{3,}?)\s+\1\b/gi, '$1')
+            .replace(/\s+/g, ' ')
+            .trim()
+          return {
+            entity_id: eid,
+            domain,
+            area: areaMap[eid] || null,
+            name: cleanName,
+            state: String(s.state || 'unknown'),
+            brightness_pct: typeof a.brightness === 'number' ? Math.round((a.brightness / 255) * 100) : null,
+            supports_brightness: supportsBrightness,
+            supports_color_temp: supportsColorTemp,
+            supports_color: supportsColor,
+            color_temp_kelvin: typeof a.color_temp_kelvin === 'number' ? a.color_temp_kelvin : null,
+            min_kelvin: typeof a.min_color_temp_kelvin === 'number' ? a.min_color_temp_kelvin : 2000,
+            max_kelvin: typeof a.max_color_temp_kelvin === 'number' ? a.max_color_temp_kelvin : 6500,
+            rgb_color: Array.isArray(a.rgb_color) ? a.rgb_color : null,
+            current_temp: a.current_temperature ?? null,
+            target_temp: a.temperature ?? null,
+            hvac_action: a.hvac_action ?? null,
+            hvac_modes: Array.isArray(a.hvac_modes) ? a.hvac_modes : null,
+            media_title: a.media_title ?? null,
+            media_artist: a.media_artist ?? null,
+            app_name: a.app_name ?? null,
+            source: a.source ?? null,
+            source_list: Array.isArray(a.source_list) ? a.source_list : null,
+            is_volume_muted: typeof a.is_volume_muted === 'boolean' ? a.is_volume_muted : null,
+            volume_pct: typeof a.volume_level === 'number' ? Math.round(a.volume_level * 100) : null,
+            percentage: typeof a.percentage === 'number' ? a.percentage : null,
+            percentage_step: typeof a.percentage_step === 'number' ? a.percentage_step : null,
+            battery_pct: typeof a.battery_level === 'number' ? a.battery_level : null,
+            last_motion: camSlug ? (motionByCamSlug[camSlug] || null) : null
+          }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+
+      res.setHeader('Cache-Control', 'no-store')
+      return res.status(200).json({ ok: true, entities })
+    } catch (err) {
+      logger.warn(`Home Dashboard GET /states failed: ${err.message}`)
+      return res.status(502).json({ error: 'Failed to reach Home Assistant.' })
+    }
+  })
+
+  server.post(['/api/chat/home/service', '/api/home/service'], async (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+
+    const baseUrl = (process.env.HOME_ASSISTANT_URL || '').trim().replace(/\/+$/, '')
+    const token = (process.env.HOME_ASSISTANT_TOKEN || '').trim()
+    if (!baseUrl || !token) {
+      return res.status(503).json({ error: 'Home Assistant is not configured.' })
+    }
+
+    const domain = String(req.body?.domain || '').trim().toLowerCase()
+    const service = String(req.body?.service || '').trim().toLowerCase()
+    const entityId = req.body?.entity_id ? String(req.body.entity_id).trim() : ''
+    const serviceData = (req.body?.service_data && typeof req.body.service_data === 'object') ? { ...req.body.service_data } : {}
+
+    if (!domain || !service || !/^[a-z0-9_]+$/.test(domain) || !/^[a-z0-9_]+$/.test(service)) {
+      return res.status(400).json({ error: 'Valid domain and service are required.' })
+    }
+    if (entityId && !serviceData.entity_id) serviceData.entity_id = entityId
+
+    try {
+      const axios = require('axios')
+      const haRes = await axios.post(
+        `${baseUrl}/api/services/${encodeURIComponent(domain)}/${encodeURIComponent(service)}`,
+        serviceData,
+        {
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          timeout: 6000
+        }
+      )
+      const updated = Array.isArray(haRes.data)
+        ? haRes.data.map(s => ({ entity_id: s.entity_id, state: s.state }))
+        : []
+      return res.status(200).json({ ok: true, updated })
+    } catch (err) {
+      logger.warn(`Home Dashboard POST /service (${domain}.${service}) failed: ${err.message}`)
+      return res.status(502).json({ error: err.response?.data?.message || err.message })
+    }
+  })
+
+  const activeCameraStreams = new Map() // streamId -> { ws, timer, ttlMs }
+  const CAMERA_STREAM_TTL_MS = 45 * 1000
+
+  function closeCameraStream (streamId) {
+    const entry = activeCameraStreams.get(streamId)
+    if (!entry) return
+    activeCameraStreams.delete(streamId)
+    if (entry.timer) clearTimeout(entry.timer)
+    try { entry.ws.close() } catch (_) {}
+  }
+
+  function touchCameraStream (streamId) {
+    const entry = activeCameraStreams.get(streamId)
+    if (!entry) return false
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => closeCameraStream(streamId), CAMERA_STREAM_TTL_MS)
+    if (entry.timer.unref) entry.timer.unref()
+    return true
+  }
+
+  // Helper to run a single authenticated WebSocket command against Home Assistant
+  function haWsCall (baseUrl, token, buildCmd, { waitForAnswer = false, keepAliveMs = 0, timeoutMs = 12000 } = {}) {
+    const WebSocket = require('ws')
+    const wsUrl = baseUrl.replace(/^http/i, 'ws') + '/api/websocket'
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl)
+      let settled = false
+      let answer = null
+      const candidates = []
+      let answerTimer = null
+
+      const done = (err, val) => {
+        if (settled) return
+        settled = true
+        if (answerTimer) clearTimeout(answerTimer)
+        clearTimeout(overallTimer)
+        if (err || !keepAliveMs) {
+          try { ws.close() } catch (_) {}
+        }
+        if (err) reject(err)
+        else resolve(val)
+      }
+
+      const overallTimer = setTimeout(() => {
+        if (waitForAnswer && answer) {
+          const streamId = keepAliveMs ? crypto.randomBytes(12).toString('hex') : null
+          if (streamId) {
+            const timer = setTimeout(() => closeCameraStream(streamId), keepAliveMs)
+            if (timer.unref) timer.unref()
+            activeCameraStreams.set(streamId, { ws, timer })
+            ws.once('close', () => closeCameraStream(streamId))
+          }
+          return done(null, { streamId, answer, candidates })
+        }
+        done(new Error('Home Assistant WebSocket timed out'))
+      }, timeoutMs)
+
+      ws.on('error', (err) => done(err))
+      ws.on('message', (raw) => {
+        let msg
+        try { msg = JSON.parse(raw.toString()) } catch (_) { return }
+        if (msg.type === 'auth_required') {
+          ws.send(JSON.stringify({ type: 'auth', access_token: token }))
+        } else if (msg.type === 'auth_invalid') {
+          done(new Error('Home Assistant WebSocket auth invalid'))
+        } else if (msg.type === 'auth_ok') {
+          ws.send(JSON.stringify({ id: 1, ...buildCmd() }))
+        } else if (msg.id === 1 && msg.type === 'result') {
+          if (!msg.success) {
+            return done(new Error(msg.error?.message || 'Home Assistant WebSocket command failed'))
+          }
+          if (!waitForAnswer) {
+            return done(null, msg.result)
+          }
+        } else if (msg.id === 1 && msg.type === 'event' && waitForAnswer) {
+          const ev = msg.event || {}
+          if (ev.type === 'answer' && ev.answer) {
+            answer = ev.answer
+            // Give ICE candidates ~600ms to trickle in before returning, while keeping WS open for Nest subscription
+            answerTimer = setTimeout(() => {
+              const streamId = keepAliveMs ? crypto.randomBytes(12).toString('hex') : null
+              if (streamId) {
+                const timer = setTimeout(() => closeCameraStream(streamId), keepAliveMs)
+                if (timer.unref) timer.unref()
+                activeCameraStreams.set(streamId, { ws, timer })
+                ws.once('close', () => closeCameraStream(streamId))
+              }
+              done(null, { streamId, answer, candidates })
+            }, 600)
+          } else if (ev.type === 'candidate' && ev.candidate) {
+            candidates.push(ev.candidate)
+          } else if (ev.type === 'error') {
+            done(new Error(ev.message || 'WebRTC offer error'))
+          }
+        }
+      })
+    })
+  }
+
+  server.get(['/api/chat/home/camera/config/:entityId', '/api/home/camera/config/:entityId'], async (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+
+    const baseUrl = (process.env.HOME_ASSISTANT_URL || '').trim().replace(/\/+$/, '')
+    const token = (process.env.HOME_ASSISTANT_TOKEN || '').trim()
+    const entityId = String(req.params.entityId || '').trim()
+    if (!baseUrl || !token) return res.status(503).json({ error: 'Home Assistant is not configured.' })
+    if (!/^camera\.[a-z0-9_]+$/i.test(entityId)) return res.status(400).json({ error: 'Invalid camera entity_id.' })
+
+    try {
+      const result = await haWsCall(baseUrl, token, () => ({
+        type: 'camera/webrtc/get_client_config',
+        entity_id: entityId
+      }), { timeoutMs: 6000 })
+      return res.status(200).json({ ok: true, config: result || {} })
+    } catch (err) {
+      logger.warn(`Home Camera config (${entityId}) failed: ${err.message}`)
+      return res.status(502).json({ error: err.message })
+    }
+  })
+
+  server.post(['/api/chat/home/camera/offer', '/api/home/camera/offer'], async (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+
+    const baseUrl = (process.env.HOME_ASSISTANT_URL || '').trim().replace(/\/+$/, '')
+    const token = (process.env.HOME_ASSISTANT_TOKEN || '').trim()
+    const entityId = String(req.body?.entity_id || '').trim()
+    const rawOffer = String(req.body?.offer || '')
+    const offer = rawOffer.trim() ? rawOffer.replace(/\r?\n/g, '\r\n').replace(/(\r\n)*$/, '\r\n') : ''
+    if (!baseUrl || !token) return res.status(503).json({ error: 'Home Assistant is not configured.' })
+    if (!/^camera\.[a-z0-9_]+$/i.test(entityId) || !offer) {
+      return res.status(400).json({ error: 'Valid camera entity_id and SDP offer are required.' })
+    }
+
+    try {
+      const result = await haWsCall(baseUrl, token, () => ({
+        type: 'camera/webrtc/offer',
+        entity_id: entityId,
+        offer
+      }), { waitForAnswer: true, keepAliveMs: CAMERA_STREAM_TTL_MS, timeoutMs: 12000 })
+      return res.status(200).json({ ok: true, streamId: result.streamId, answer: result.answer, candidates: result.candidates })
+    } catch (err) {
+      logger.warn(`Home Camera WebRTC offer (${entityId}) failed: ${err.message}`)
+      return res.status(502).json({ error: err.message })
+    }
+  })
+
+  server.post(['/api/chat/home/camera/keepalive', '/api/home/camera/keepalive'], (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+    const streamId = String(req.body?.streamId || req.query?.streamId || '').trim()
+    const alive = streamId ? touchCameraStream(streamId) : false
+    return res.status(200).json({ ok: alive })
+  })
+
+  server.post(['/api/chat/home/camera/stop', '/api/home/camera/stop'], (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+    const streamId = String(req.body?.streamId || req.query?.streamId || '').trim()
+    if (streamId) closeCameraStream(streamId)
+    return res.status(200).json({ ok: true })
   })
 
   // Serve generated Web Chat artifacts (charts, screenshots, CSVs from run_code / browse_page / send_file)
@@ -395,8 +751,8 @@ function setupServer (coreOrBot, database) {
     }
   })
 
-  // Web Chat Interface Routes
-  server.get(['/', '/chat', '/chat/'], (req, res, next) => {
+  // Web Chat & Smart Home Interface Routes
+  server.get(['/', '/chat', '/chat/', '/home', '/home/'], (req, res, next) => {
     // If Twitch sends challenge on root /, delegate to Twitch challenge handler
     if (req.query && (req.query['hub.challenge'] || req.query.challenge)) {
       return next()
@@ -480,9 +836,9 @@ function setupServer (coreOrBot, database) {
       const user = authManager.upsertUser(profile)
       const token = authManager.createSessionToken(user)
 
-      // Set session cookie (30 days) and redirect to /chat
+      // Set session cookie (30 days) and redirect to root /
       res.setHeader('Set-Cookie', `skynet_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`)
-      res.redirect('/chat')
+      res.redirect('/')
     } catch (err) {
       logger.error(`OAuth Callback Error for "${providerName}": ${err.message}`)
       res.status(500).send(`Authentication failed: ${err.message}`)

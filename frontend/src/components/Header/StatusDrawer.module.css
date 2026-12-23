@@ -117,6 +117,34 @@
   min-width: 0;
 }
 
+.nodeRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.warmBtn {
+  background: rgba(251, 188, 4, 0.14);
+  color: #fbbc04;
+  border: 1px solid rgba(251, 188, 4, 0.35);
+  border-radius: 999px;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.warmBtn:hover:not(:disabled) {
+  background: rgba(251, 188, 4, 0.24);
+}
+
+.warmBtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .nodeModel {
   font-size: 0.74rem;
   color: var(--text-muted);
@@ -175,6 +203,10 @@
 
 .dotGreen {
   background: #57f287;
+}
+
+.dotAmber {
+  background: #fbbc04;
 }
 
 .dotRed {

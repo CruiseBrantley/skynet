@@ -3,12 +3,17 @@ import styles from "./App.module.css";
 import { Header } from "./components/Header/Header";
 import { ChatContainer } from "./components/ChatContainer/ChatContainer";
 import { ChatInput } from "./components/ChatInput/ChatInput";
+import { HomeDashboard } from "./components/HomeDashboard/HomeDashboard";
 import { useChat } from "./hooks/useChat";
 import { useVoice } from "./hooks/useVoice";
 import type { AuthUser, AuthProvider } from "./types";
 
 export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [activeTab, setActiveTab] = useState<"chat" | "home">(() => {
+    const p = window.location.pathname.toLowerCase();
+    return p.startsWith("/chat") ? "chat" : "home";
+  });
   const [providers, setProviders] = useState<AuthProvider[]>([
     { name: "discord", displayName: "Discord" },
     { name: "twitch", displayName: "Twitch" }
@@ -86,6 +91,21 @@ export const App: React.FC = () => {
     wasStreamingRef.current = isStreaming;
   }, [isStreaming, voiceEnabled, messages, speak]);
 
+  const canAccessHome = Boolean(user?.isOwner);
+  const currentTab = canAccessHome ? activeTab : "chat";
+
+  const handleSelectTab = (tab: "chat" | "home") => {
+    setActiveTab(tab);
+    try {
+      const targetPath = tab === "home" ? "/" : "/chat";
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState(null, "", targetPath);
+      }
+    } catch {
+      // ignore history errors
+    }
+  };
+
   return (
     <div className={styles.appContainer}>
       <Header
@@ -97,32 +117,40 @@ export const App: React.FC = () => {
         onToggleVoice={toggleVoiceMode}
         isSpeaking={Boolean(speakingId)}
         onStopSpeaking={stopSpeaking}
+        activeTab={currentTab}
+        onSelectTab={canAccessHome ? handleSelectTab : undefined}
       />
-      <ChatContainer
-        messages={messages}
-        isStreaming={isStreaming}
-        isRecovering={isRecovering}
-        thinkingStatus={thinkingStatus}
-        activitySteps={activitySteps}
-        activePrompt={activePrompt}
-        user={user}
-        onQuickPrompt={sendMessage}
-        onAnswerPrompt={answerPrompt}
-        speakingId={speakingId}
-        onSpeak={speak}
-        onStopSpeaking={stopSpeaking}
-      />
-      <ChatInput
-        onSend={sendMessage}
-        onStop={stopStreaming}
-        disabled={isStreaming}
-        isListening={isListening}
-        isTranscribing={isTranscribing}
-        micSupported={micSupported}
-        micError={micError}
-        voiceEnabled={voiceEnabled}
-        onToggleMic={toggleListening}
-      />
+      {currentTab === "home" ? (
+        <HomeDashboard />
+      ) : (
+        <>
+          <ChatContainer
+            messages={messages}
+            isStreaming={isStreaming}
+            isRecovering={isRecovering}
+            thinkingStatus={thinkingStatus}
+            activitySteps={activitySteps}
+            activePrompt={activePrompt}
+            user={user}
+            onQuickPrompt={sendMessage}
+            onAnswerPrompt={answerPrompt}
+            speakingId={speakingId}
+            onSpeak={speak}
+            onStopSpeaking={stopSpeaking}
+          />
+          <ChatInput
+            onSend={sendMessage}
+            onStop={stopStreaming}
+            disabled={isStreaming}
+            isListening={isListening}
+            isTranscribing={isTranscribing}
+            micSupported={micSupported}
+            micError={micError}
+            voiceEnabled={voiceEnabled}
+            onToggleMic={toggleListening}
+          />
+        </>
+      )}
     </div>
   );
 };

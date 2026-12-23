@@ -21,6 +21,7 @@ module.exports = {
   description: 'Sends a rich Discord embed. CRITICAL: Use parameters directly at the root. Do NOT nest under an "embed" key.',
   schema: {
     title: 'string — embed title',
+    url: 'string — optional clickable URL for the embed title',
     description: 'string — main body text of the embed',
     color: 'string|number — color name (blue, green, red, etc.) or hex number (default: blue)',
     fields: 'array of { name: string, value: string, inline?: boolean } objects',
@@ -45,9 +46,10 @@ module.exports = {
       .setColor(color)
       .setTimestamp()
 
+    if (params.url && /^https?:\/\//i.test(String(params.url).trim())) embed.setURL(String(params.url).trim())
     if (params.footer) embed.setFooter({ text: String(params.footer).substring(0, 2048) })
-    if (params.thumbnail) embed.setThumbnail(params.thumbnail)
-    if (params.image) embed.setImage(params.image)
+    if (params.thumbnail && /^https?:\/\//i.test(String(params.thumbnail).trim())) embed.setThumbnail(String(params.thumbnail).trim())
+    if (params.image && /^https?:\/\//i.test(String(params.image).trim())) embed.setImage(String(params.image).trim())
 
     if (Array.isArray(params.fields)) {
       const validFields = params.fields

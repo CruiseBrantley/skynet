@@ -193,6 +193,38 @@
   cursor: wait;
 }
 
+.tabSwitcher {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+  gap: 2px;
+}
+
+.tabBtn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 0.24rem 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tabBtn:hover {
+  color: var(--text-bright);
+}
+
+.tabBtnActive {
+  background: rgba(75, 144, 255, 0.2);
+  color: #8ab4f8;
+  font-weight: 600;
+}
+
 .dmPendingBadge {
   display: inline-flex;
   align-items: center;
@@ -330,7 +362,39 @@
     font-size: 0.76rem;
   }
 
-  .dmPendingBadge {
+  .tabSwitcher {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+  gap: 2px;
+}
+
+.tabBtn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 0.24rem 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tabBtn:hover {
+  color: var(--text-bright);
+}
+
+.tabBtnActive {
+  background: rgba(75, 144, 255, 0.2);
+  color: #8ab4f8;
+  font-weight: 600;
+}
+
+.dmPendingBadge {
     padding: 0.28rem 0.6rem;
     font-size: 0.76rem;
   }
