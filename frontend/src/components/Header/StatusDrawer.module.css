@@ -232,3 +232,81 @@
     grid-template-columns: 1fr;
   }
 }
+
+.voicePicker {
+  margin-top: 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.voiceGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.voiceGroupTitle {
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.voiceGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.voiceChip {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.voiceChipActive {
+  border-color: rgba(75, 144, 255, 0.65);
+  background: rgba(75, 144, 255, 0.14);
+}
+
+.voicePlayBtn {
+  background: transparent;
+  border: none;
+  color: var(--text-bright);
+  font-size: 0.74rem;
+  padding: 0.24rem 0.5rem;
+  cursor: pointer;
+}
+
+.voicePlayBtn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.voiceUseBtn {
+  background: rgba(255, 255, 255, 0.06);
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--accent, #8ab4f8);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.24rem 0.48rem;
+  cursor: pointer;
+}
+
+.voiceUseBtn:hover:not(:disabled) {
+  background: rgba(75, 144, 255, 0.24);
+}
+
+.voiceUseBtn:disabled {
+  color: #57f287;
+  cursor: default;
+}

@@ -1,4 +1,5 @@
 const crypto = require('crypto')
+const { isTrustedHomeLan } = require('./lanTrust')
 
 /**
  * Registers OAuth (Discord / Twitch) and passwordless Discord DM One-Tap Login routes.
@@ -13,9 +14,12 @@ function registerAuthRoutes (server, { authManager, coreOrBot, bot, logger }) {
   // Auth: Current Session State
   server.get(['/api/chat/auth/me', '/api/auth/me'], (req, res) => {
     const session = authManager.resolveSession(req)
+    const isHomeLan = isTrustedHomeLan(req)
     if (session) {
       res.status(200).json({
         authenticated: true,
+        isHomeLan,
+        homeAccess: Boolean(session.isOwner || isHomeLan),
         user: {
           id: session.userId,
           profileId: session.profileId,
@@ -26,7 +30,12 @@ function registerAuthRoutes (server, { authManager, coreOrBot, bot, logger }) {
         }
       })
     } else {
-      res.status(200).json({ authenticated: false, user: null })
+      res.status(200).json({
+        authenticated: false,
+        isHomeLan,
+        homeAccess: isHomeLan,
+        user: null
+      })
     }
   })
 

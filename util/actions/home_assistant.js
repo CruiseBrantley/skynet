@@ -20,25 +20,49 @@ async function fetchStatesCached (baseUrl, headers, { forceRefresh = false } = {
   return states
 }
 
+function inferPreferredDomain (target) {
+  const q = String(target || '').toLowerCase()
+  if (/\b(fan|ceiling fan)\b/.test(q) && !/\b(light|lights|lamp|bulb)\b/.test(q)) return 'fan'
+  if (/\b(lamp|light|lights|bulb|strip|backlight)\b/.test(q)) return 'light'
+  if (/\b(thermostat|temperature|hvac|ac|heater|climate)\b/.test(q)) return 'climate'
+  if (/\b(vacuum|roborock)\b/.test(q)) return 'vacuum'
+  if (/\b(scene)\b/.test(q)) return 'scene'
+  return ''
+}
+
 function resolveEntityByTarget (states, target, preferredDomain = '') {
   const q = String(target || '').trim().toLowerCase()
   if (!q) return null
-  const pref = String(preferredDomain || '').trim().toLowerCase()
-  const candidates = states.filter(s => {
+  const wantsSegment = q.includes('segment')
+  const explicitPref = String(preferredDomain || '').trim().toLowerCase()
+  const inferredPref = explicitPref || inferPreferredDomain(q)
+
+  const matchWithDomain = (domFilter) => states.filter(s => {
     const eid = String(s.entity_id || '').toLowerCase()
+    if (!wantsSegment && /_segment_\d+$/.test(eid)) return false
     const dom = eid.split('.')[0]
-    if (pref && dom !== pref) return false
-    if (!pref && !DEFAULT_LIST_DOMAINS.has(dom)) return false
+    if (domFilter && dom !== domFilter) return false
+    if (!domFilter && !DEFAULT_LIST_DOMAINS.has(dom)) return false
     const fname = String(s.attributes?.friendly_name || '').toLowerCase()
     return eid === q || fname === q || eid.includes(q) || fname.includes(q)
   })
+
+  let candidates = matchWithDomain(inferredPref)
+  if (candidates.length === 0 && !explicitPref && inferredPref) {
+    candidates = matchWithDomain('')
+  }
   if (candidates.length === 0) return null
-  // Prefer exact friendly_name or entity_id match first
+  // Prefer exact friendly_name or entity_id match first, then shorter friendly_name
   const exact = candidates.find(s =>
     String(s.entity_id || '').toLowerCase() === q ||
     String(s.attributes?.friendly_name || '').toLowerCase() === q
   )
-  return exact ? exact.entity_id : candidates[0].entity_id
+  if (exact) return exact.entity_id
+  candidates.sort((a, b) =>
+    String(a.attributes?.friendly_name || a.entity_id).length -
+    String(b.attributes?.friendly_name || b.entity_id).length
+  )
+  return candidates[0].entity_id
 }
 
 function getHaConfig () {
@@ -88,9 +112,9 @@ function summarizeAttributes (domain, attrs = {}) {
 
 module.exports = {
   name: 'home_assistant',
-  description: 'Controls and inspects the owner\'s smart home via Home Assistant (lights, switches, thermostat/climate, scenes, fans, vacuum, media players, sensors). Owner-only. FASTEST PATH: Use operation "assist" with natural language `text` (e.g. "turn off the office lights", "what is the hallway temperature", "set thermostat to 70") — it executes in ~200ms in a single call and natively understands areas/rooms/aliases. Fall back to "list" + "call_service" only if assist cannot match.',
+  description: 'Controls and inspects the owner\'s smart home via Home Assistant (lights, switches, thermostat/climate, scenes, fans, vacuum, media players, sensors). Owner-only. For controlling/mutating devices, ALWAYS use exact entity_ids with "turn_on", "turn_off", "toggle", "set_temperature", "activate_scene", or "call_service" (use "list" first if you don\'t already know the exact entity_id). Only use "assist" for simple read-only status queries (e.g. "what is the hallway temperature") — never for turning devices on/off or multi-device commands because HA Assist can over-match rooms and combo fixtures.',
   schema: {
-    operation: 'string — one of: "assist" (fastest natural-language command/query), "list", "get_state", "turn_on", "turn_off", "toggle", "set_temperature", "activate_scene", "call_service"',
+    operation: 'string — one of: "list", "get_state", "turn_on", "turn_off", "toggle", "set_temperature", "activate_scene", "call_service", "assist" (read-only status queries only)',
     text: 'string (optional) — natural-language smart-home command or question for operation "assist" (e.g. "turn off the living room lights")',
     target: 'string (optional) — friendly device/room name to resolve automatically without a separate list call (e.g. "office lamp")',
     entity_id: 'string (optional) — exact Home Assistant entity ID (e.g. "light.office", "climate.hallway_hallway", "scene.movie_time")',
@@ -147,8 +171,10 @@ module.exports = {
         const domainFilter = params.domain ? String(params.domain).trim().toLowerCase() : ''
         const searchFilter = params.search ? String(params.search).trim().toLowerCase() : ''
 
+        const wantsSegments = searchFilter.includes('segment')
         let filtered = allStates.filter(s => {
           const eid = String(s.entity_id || '')
+          if (!wantsSegments && /_segment_\d+$/i.test(eid)) return false
           const dom = eid.split('.')[0]
           const fname = String(s.attributes?.friendly_name || '')
           if (domainFilter && dom !== domainFilter) return false

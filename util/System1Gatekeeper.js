@@ -34,13 +34,36 @@ class System1Client {
   constructor (options = {}) {
     const envBase = typeof process !== 'undefined' ? process.env?.SYSTEM1_BASE_URL || process.env?.VON_BASE_URL || process.env?.TYPESAFE_BASE_URL : undefined
     this.baseURL = (options.baseURL || envBase || 'http://localhost:11434').replace(/\/$/, '')
+    this.explicitBaseURL = Boolean(options.explicitBaseURL || envBase)
     const envKey = typeof process !== 'undefined' ? process.env?.SYSTEM1_API_KEY || process.env?.VON_API_KEY || process.env?.TYPESAFE_API_KEY : undefined
     this.apiKey = options.apiKey || envKey || undefined
     this.timeout = options.timeout ?? 30000
   }
 
-  async systemOne ({ state, questions, model = process.env.SYSTEM1_MODEL || process.env.VON_MODEL || 'nimble', timeout, signal }) {
-    const url = `${this.baseURL}/v1/systemone`
+  _resolveTarget (requestedModel) {
+    const fallbackModel = requestedModel || process.env.SYSTEM1_MODEL || process.env.VON_MODEL || 'nimble'
+    if (this.explicitBaseURL || process.env.NODE_ENV === 'test') {
+      return { baseURL: this.baseURL, model: fallbackModel, fallbackBaseURL: null, fallbackModel: null }
+    }
+    try {
+      const nodeHealth = require('./nodeHealth')
+      if (nodeHealth && typeof nodeHealth.getActiveSystem1Target === 'function') {
+        const target = nodeHealth.getActiveSystem1Target()
+        if (target?.baseURL) {
+          return {
+            baseURL: target.baseURL,
+            model: target.id === 'secondary' ? target.model : fallbackModel,
+            fallbackBaseURL: target.fallbackBaseURL || null,
+            fallbackModel: target.fallbackModel || fallbackModel
+          }
+        }
+      }
+    } catch (_) {}
+    return { baseURL: this.baseURL, model: fallbackModel, fallbackBaseURL: null, fallbackModel: null }
+  }
+
+  async _postSystemOne ({ baseURL, model, state, questions, timeout, signal }) {
+    const url = `${baseURL}/v1/systemone`
     const headers = { 'Content-Type': 'application/json' }
     if (this.apiKey) {
       headers.Authorization = `Bearer ${this.apiKey}`
@@ -79,6 +102,33 @@ class System1Client {
       if (signal) {
         try { signal.removeEventListener('abort', onExternalAbort) } catch {}
       }
+    }
+  }
+
+  async systemOne ({ state, questions, model, timeout, signal }) {
+    const target = this._resolveTarget(model)
+    try {
+      return await this._postSystemOne({
+        baseURL: target.baseURL,
+        model: target.model,
+        state,
+        questions,
+        timeout,
+        signal
+      })
+    } catch (err) {
+      if (target.fallbackBaseURL && target.fallbackBaseURL !== target.baseURL && !signal?.aborted) {
+        logger.warn(`System1Client: Secondary endpoint ${target.baseURL} failed (${err.message}); falling back to ${target.fallbackBaseURL}`)
+        return await this._postSystemOne({
+          baseURL: target.fallbackBaseURL,
+          model: target.fallbackModel,
+          state,
+          questions,
+          timeout,
+          signal
+        })
+      }
+      throw err
     }
   }
 }

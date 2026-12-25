@@ -1,4 +1,4 @@
-const CACHE_NAME = 'skynet-shell-v6';
+const CACHE_NAME = 'skynet-shell-v7';
 const ASSETS_TO_CACHE = [
   './manifest.json',
   './icon.svg',

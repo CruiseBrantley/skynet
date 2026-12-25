@@ -35,7 +35,7 @@ function registerStatusAndVoiceRoutes (server, { authManager, coreOrBot, webArti
     const { hasAnyChannelInFlight, getInFlightCount } = require('../../util/inFlightChannels')
     const bgRegistry = require('../../util/backgroundTaskRegistry')
     const nodeHealth = require('../../util/nodeHealth')
-    const { hasKokoro } = require('../../util/tts')
+    const { hasKokoro, getActiveVoice } = require('../../util/tts')
 
     const nodes = await nodeHealth.getSnapshot()
 
@@ -81,7 +81,8 @@ function registerStatusAndVoiceRoutes (server, { authManager, coreOrBot, webArti
       discordOnline,
       nodes,
       voice: {
-        tts: hasKokoro() ? `Kokoro-82M (${process.env.KOKORO_VOICE || 'bm_george'})` : 'Piper',
+        tts: hasKokoro() ? `Kokoro-82M (${getActiveVoice()})` : 'Piper',
+        activeVoice: getActiveVoice(),
         stt: fs.existsSync(path.join(__dirname, '../../tts_engine/ggml-large-v3-turbo-q5_0.bin')) ? 'Whisper Large-v3-Turbo' : 'Whisper Base'
       },
       activeTasks: session ? activeTasks : activeTasks.map(t => ({ id: t.id, type: t.type, status: t.status, startedAt: t.startedAt })),
@@ -113,6 +114,27 @@ function registerStatusAndVoiceRoutes (server, { authManager, coreOrBot, webArti
     }
     res.setHeader('Cache-Control', 'public, max-age=86400')
     return res.sendFile(fullPath)
+  })
+
+  // List available Kokoro English voices (GET /api/chat/tts/voices)
+  server.get('/api/chat/tts/voices', (req, res) => {
+    const { KOKORO_EN_VOICES, getActiveVoice } = require('../../util/tts')
+    return res.status(200).json({ ok: true, active: getActiveVoice(), voices: KOKORO_EN_VOICES })
+  })
+
+  // Switch active default Kokoro voice (POST /api/chat/tts/voice, owner-only)
+  server.post('/api/chat/tts/voice', (req, res) => {
+    const session = authManager.resolveSession(req)
+    if (!session) return res.status(401).json({ error: 'Authentication required.' })
+    if (!session.isOwner) return res.status(403).json({ error: 'Owner access required.' })
+    const { setActiveVoice } = require('../../util/tts')
+    try {
+      const active = setActiveVoice(req.body?.voice)
+      logger.info(`TTS: Active Kokoro voice changed to "${active}"`)
+      return res.status(200).json({ ok: true, active })
+    } catch (err) {
+      return res.status(400).json({ error: err.message })
+    }
   })
 
   // Local Neural TTS Endpoint (POST /api/chat/tts) using Kokoro-82M (with Piper fallback)

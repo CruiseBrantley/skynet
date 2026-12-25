@@ -10,6 +10,7 @@ import type { AuthUser, AuthProvider } from "./types";
 
 export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [homeAccess, setHomeAccess] = useState(false);
   const [activeTab, setActiveTab] = useState<"chat" | "home">(() => {
     const p = window.location.pathname.toLowerCase();
     return p.startsWith("/chat") ? "chat" : "home";
@@ -34,6 +35,7 @@ export const App: React.FC = () => {
         } else {
           setUser(null);
         }
+        setHomeAccess(Boolean(meData.homeAccess || meData.user?.isOwner));
 
         if (provData && Array.isArray(provData.providers) && provData.providers.length > 0) {
           setProviders(provData.providers);
@@ -91,7 +93,7 @@ export const App: React.FC = () => {
     wasStreamingRef.current = isStreaming;
   }, [isStreaming, voiceEnabled, messages, speak]);
 
-  const canAccessHome = Boolean(user?.isOwner);
+  const canAccessHome = Boolean(user?.isOwner || homeAccess);
   const currentTab: "chat" | "home" = canAccessHome ? activeTab : "chat";
 
   const handleSelectTab = (tab: "chat" | "home") => {
@@ -152,6 +154,7 @@ export const App: React.FC = () => {
       />
       {currentTab === "home" ? (
         <HomeDashboard
+          isOwner={Boolean(user?.isOwner)}
           homeCommand={{
             isListening,
             isTranscribing,

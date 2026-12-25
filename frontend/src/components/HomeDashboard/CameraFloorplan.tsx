@@ -17,6 +17,7 @@ interface PinPos {
 
 interface CameraFloorplanProps {
   cameras: FloorplanCamera[];
+  canEditPins?: boolean;
 }
 
 const SVG_W = 720;
@@ -72,7 +73,7 @@ function buildFovPath(cx: number, cy: number, angleDeg: number, radius = FOV_RAD
   return `M ${cx.toFixed(1)} ${cy.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${radius} ${radius} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z`;
 }
 
-export const CameraFloorplan: React.FC<CameraFloorplanProps> = ({ cameras }) => {
+export const CameraFloorplan: React.FC<CameraFloorplanProps> = ({ cameras, canEditPins = false }) => {
   const [pins, setPins] = useState<Record<string, PinPos>>(FALLBACK_PINS);
   const [editMode, setEditMode] = useState(false);
   const [saveNote, setSaveNote] = useState<string | null>(null);
@@ -266,18 +267,20 @@ export const CameraFloorplan: React.FC<CameraFloorplanProps> = ({ cameras }) => 
         </span>
         <div className={styles.floorplanActions}>
           {saveNote && <span className={styles.floorplanSaveNote}>{saveNote}</span>}
-          {editMode && (
+          {canEditPins && editMode && (
             <button type="button" className={styles.floorplanResetBtn} onClick={handleResetDefaults}>
               Reset
             </button>
           )}
-          <button
-            type="button"
-            className={styles.floorplanEditBtn + (editMode ? " " + styles.floorplanEditBtnActive : "")}
-            onClick={() => setEditMode((v) => !v)}
-          >
-            {editMode ? "✓ Done Positioning" : "📍 Edit Positions"}
-          </button>
+          {canEditPins && (
+            <button
+              type="button"
+              className={styles.floorplanEditBtn + (editMode ? " " + styles.floorplanEditBtnActive : "")}
+              onClick={() => setEditMode((v) => !v)}
+            >
+              {editMode ? "✓ Done Positioning" : "📍 Edit Positions"}
+            </button>
+          )}
         </div>
       </div>
 

@@ -495,8 +495,8 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
 
     const primaryModel = process.env.GEMINI_MODEL || 'gemini-4-helium'
     const candidateModels = [primaryModel, 'gemini-4-helium', 'gemini-4-hydrogen', 'gemini-flash-latest', 'gemini-flash-lite-latest'].filter((v, i, a) => a.indexOf(v) === i)
-    const geminiTtftMs = parseInt(process.env.GEMINI_TTFT_MS, 10) || 15000
-    const geminiInactivityMs = parseInt(process.env.GEMINI_INACTIVITY_MS, 10) || 12000
+    const geminiTtftMs = parseInt(process.env.GEMINI_TTFT_MS, 10) || 30000
+    const geminiInactivityMs = parseInt(process.env.GEMINI_INACTIVITY_MS, 10) || 15000
 
     let geminiContents = []
     if (payload.messages) {
@@ -678,7 +678,23 @@ async function queryOllama (endpoint, payload, fallbackLevel = 0, onToken = null
       const msgChars = payload.messages.reduce((sum, m) => sum + String(m?.content || '').length + (m?.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0)
 
       if (msgChars + toolsChars > totalBudgetChars) {
-        const sysMsgs = payload.messages.filter(m => m.role === 'system')
+        const hasNativeTools = Array.isArray(payload.tools) && payload.tools.length > 0
+        const maxSysBudget = Math.max(2500, totalBudgetChars - toolsChars - 4500)
+        const sysMsgs = payload.messages
+          .filter(m => m.role === 'system')
+          .map(m => {
+            let text = String(m?.content || '')
+            // Strip redundant prose "Available tools:" dump when native tool schemas are already passed
+            if (hasNativeTools && text.includes('Available tools:')) {
+              text = text.replace(/Available tools:[\s\S]*?(?=\n\n(?:Guidelines:|Tool-Use|Long-Term|\[HOME COMMAND|$))/i, 'Available tools: Provided via native function schemas.\n')
+            }
+            if (text.length > maxSysBudget) {
+              const headLen = Math.floor(maxSysBudget * 0.65)
+              const tailLen = Math.max(400, maxSysBudget - headLen - 60)
+              text = `${text.slice(0, headLen)}\n...[system prompt trimmed for secondary 16k ctx]...\n${text.slice(-tailLen)}`
+            }
+            return { ...m, content: text }
+          })
         const nonSys = payload.messages.filter(m => m.role !== 'system')
         const sysChars = sysMsgs.reduce((sum, m) => sum + String(m?.content || '').length, 0)
         const remainingBudget = Math.max(2000, totalBudgetChars - toolsChars - sysChars)

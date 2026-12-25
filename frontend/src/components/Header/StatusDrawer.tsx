@@ -1,5 +1,13 @@
-import React, { useState } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import styles from "./StatusDrawer.module.css";
+
+interface VoiceOption {
+  id: string;
+  label: string;
+  group: string;
+}
+
+const VOICE_PREVIEW_SAMPLE = "Good evening. All smart home systems are online and ready.";
 
 export interface BotNodeStatus {
   id: string;
@@ -76,6 +84,89 @@ function formatNextRun(ts?: number | null): string {
 
 export const StatusDrawer: React.FC<StatusDrawerProps> = ({ status, loading, onRefresh, onClose }) => {
   const [warmingId, setWarmingId] = useState<string | null>(null);
+  const [voicesOpen, setVoicesOpen] = useState(false);
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [activeVoice, setActiveVoice] = useState<string | null>(null);
+  const [previewingId, setPreviewingId] = useState<string | null>(null);
+  const [savingVoiceId, setSavingVoiceId] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!voicesOpen || voices.length > 0) return;
+    fetch("/api/chat/tts/voices", { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && Array.isArray(d.voices)) {
+          setVoices(d.voices);
+          if (d.active) setActiveVoice(d.active);
+        }
+      })
+      .catch(() => {});
+  }, [voicesOpen, voices.length]);
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
+  const handlePreviewVoice = async (voiceId: string) => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (previewingId === voiceId) {
+      setPreviewingId(null);
+      return;
+    }
+    setPreviewingId(voiceId);
+    try {
+      const res = await fetch("/api/chat/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ text: VOICE_PREVIEW_SAMPLE, voice: voiceId })
+      });
+      if (!res.ok) throw new Error("TTS preview failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        setPreviewingId((cur) => (cur === voiceId ? null : cur));
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        setPreviewingId((cur) => (cur === voiceId ? null : cur));
+      };
+      await audio.play();
+    } catch {
+      setPreviewingId((cur) => (cur === voiceId ? null : cur));
+    }
+  };
+
+  const handleSelectVoice = async (voiceId: string) => {
+    setSavingVoiceId(voiceId);
+    try {
+      const res = await fetch("/api/chat/tts/voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ voice: voiceId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        setActiveVoice(data.active || voiceId);
+        onRefresh();
+      }
+    } finally {
+      setSavingVoiceId(null);
+    }
+  };
 
   const handleWarmup = async (nodeId: string) => {
     setWarmingId(nodeId);
@@ -158,8 +249,57 @@ export const StatusDrawer: React.FC<StatusDrawerProps> = ({ status, loading, onR
               </ul>
               <div className={styles.voiceRow}>
                 <span>Voice: {status.voice.tts}</span>
-                <span>STT: {status.voice.stt}</span>
+                <button
+                  type="button"
+                  className={styles.warmBtn}
+                  onClick={() => setVoicesOpen((v) => !v)}
+                >
+                  {voicesOpen ? "Hide Voices" : "🎙️ Audition Voices"}
+                </button>
               </div>
+              {voicesOpen && (
+                <div className={styles.voicePicker}>
+                  {["American Male", "American Female", "British Male", "British Female"].map((groupName) => {
+                    const groupVoices = voices.filter((v) => v.group === groupName);
+                    if (groupVoices.length === 0) return null;
+                    return (
+                      <div key={groupName} className={styles.voiceGroup}>
+                        <div className={styles.voiceGroupTitle}>{groupName}</div>
+                        <div className={styles.voiceGrid}>
+                          {groupVoices.map((v) => {
+                            const isSelected = activeVoice === v.id;
+                            const isPlaying = previewingId === v.id;
+                            const isSaving = savingVoiceId === v.id;
+                            return (
+                              <div
+                                key={v.id}
+                                className={styles.voiceChip + (isSelected ? " " + styles.voiceChipActive : "")}
+                              >
+                                <button
+                                  type="button"
+                                  className={styles.voicePlayBtn}
+                                  onClick={() => handlePreviewVoice(v.id)}
+                                  title={`Preview ${v.label} (${v.id})`}
+                                >
+                                  {isPlaying ? "⏹" : "▶"} {v.label}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={styles.voiceUseBtn}
+                                  disabled={isSelected || isSaving}
+                                  onClick={() => handleSelectVoice(v.id)}
+                                >
+                                  {isSelected ? "✓" : isSaving ? "…" : "Use"}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
             <section className={styles.card}>

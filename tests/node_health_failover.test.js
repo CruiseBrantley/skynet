@@ -76,4 +76,102 @@ describe('NodeHealth & SearXNG instant failover', () => {
     nodeHealth.markHostStatus(primaryHost, primaryPort, true)
     expect(nodeHealth.isHostOnline(primaryHost, primaryPort)).toBe(true)
   })
+
+  test('routes System 1 to RTX 3070 when 5090 is online and 3070 has nimble:9b-q4_K_M installed', () => {
+    nodeHealth._installedCache.clear()
+    nodeHealth.markStatus('primary', true)
+    nodeHealth.markStatus('secondary', true)
+    nodeHealth._installedCache.set('secondary', {
+      models: ['nomic-embed-text:latest', 'qwen3.5:9b', 'nimble:9b-q4_K_M'],
+      fetchedAt: Date.now()
+    })
+
+    const target = nodeHealth.getActiveSystem1Target()
+    expect(target.id).toBe('secondary')
+    expect(target.model).toBe('nimble:9b-q4_K_M')
+    expect(target.baseURL).toContain('192.168.50.100:11434')
+    expect(target.fallbackBaseURL).toBe('http://127.0.0.1:11434')
+
+    // When 5090 goes offline, System 1 falls back to Mac Mini
+    nodeHealth.markStatus('primary', false)
+    const fallbackTarget = nodeHealth.getActiveSystem1Target()
+    expect(fallbackTarget.id).toBe('local')
+    expect(fallbackTarget.baseURL).toBe('http://127.0.0.1:11434')
+  })
+
+  test('reconcileWarmModels shifts 3070 to nimble via /v1/systemone when 5090 is online and back to qwen3.5:9b when offline', async () => {
+    nodeHealth._installedCache.clear()
+    nodeHealth._lastWarmAttempt.clear()
+    axios.post.mockResolvedValue({ data: { ok: true } })
+
+    nodeHealth._state.set('primary', { id: 'primary', name: 'RTX 5090 (Primary)', model: 'qwen4:35b-a3b', host: '192.168.50.182', port: 11434, online: true, warm: true, loadedModels: ['qwen4:35b-a3b'], checkedAt: Date.now() })
+    nodeHealth._state.set('secondary', { id: 'secondary', name: 'RTX 3070', model: 'qwen3.5:9b', host: '192.168.50.100', port: 11434, online: true, warm: true, loadedModels: ['qwen3.5:9b'], checkedAt: Date.now() })
+    nodeHealth._installedCache.set('secondary', { models: ['qwen3.5:9b', 'nimble:9b-q4_K_M'], fetchedAt: Date.now() })
+
+    await nodeHealth.reconcileWarmModels()
+    expect(axios.post).toHaveBeenCalledWith(
+      'http://192.168.50.100:11434/api/generate',
+      expect.objectContaining({ model: 'qwen3.5:9b', keep_alive: 0 }),
+      expect.any(Object)
+    )
+    expect(axios.post).toHaveBeenCalledWith(
+      'http://192.168.50.100:11434/v1/systemone',
+      expect.objectContaining({ model: 'nimble:9b-q4_K_M', keep_alive: -1 }),
+      expect.any(Object)
+    )
+
+    // Now simulate 5090 going offline with nimble loaded on 3070
+    jest.clearAllMocks()
+    nodeHealth._lastWarmAttempt.clear()
+    nodeHealth._state.get('primary').online = false
+    nodeHealth._state.get('secondary').loadedModels = ['nimble:9b-q4_K_M']
+
+    await nodeHealth.reconcileWarmModels()
+    expect(axios.post).toHaveBeenCalledWith(
+      'http://192.168.50.100:11434/v1/systemone',
+      expect.objectContaining({ model: 'nimble:9b-q4_K_M', keep_alive: 0 }),
+      expect.any(Object)
+    )
+    expect(axios.post).toHaveBeenCalledWith(
+      'http://192.168.50.100:11434/api/generate',
+      expect.objectContaining({ model: 'qwen3.5:9b', keep_alive: -1, options: { num_ctx: 16384 } }),
+      expect.any(Object)
+    )
+  })
+
+  test('auto-warms RTX 5090 with matching num_ctx=65536 only after 2 consecutive cold polls', async () => {
+    nodeHealth._lastWarmAttempt.clear()
+    nodeHealth._coldPolls.clear()
+    axios.post.mockResolvedValue({ data: { ok: true } })
+
+    nodeHealth._state.set('primary', {
+      id: 'primary',
+      name: 'RTX 5090 (Primary)',
+      model: 'qwen4:35b-a3b',
+      host: '192.168.50.182',
+      port: 11434,
+      online: true,
+      warm: false,
+      loadedModels: [],
+      checkedAt: Date.now()
+    })
+
+    // First cold poll (e.g. transient empty /api/ps during reload) should NOT trigger auto-warm
+    nodeHealth._coldPolls.set('primary', 1)
+    await nodeHealth.reconcileWarmModels()
+    expect(axios.post).not.toHaveBeenCalled()
+
+    // Second consecutive cold poll SHOULD trigger auto-warm with num_ctx: 65536
+    nodeHealth._coldPolls.set('primary', 2)
+    await nodeHealth.reconcileWarmModels()
+    expect(axios.post).toHaveBeenCalledWith(
+      'http://192.168.50.182:11434/api/generate',
+      expect.objectContaining({
+        model: 'qwen4:35b-a3b',
+        keep_alive: -1,
+        options: { num_ctx: 65536 }
+      }),
+      expect.any(Object)
+    )
+  })
 })

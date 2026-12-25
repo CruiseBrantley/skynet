@@ -1,10 +1,26 @@
 .header {
+  position: sticky;
+  top: 0;
+  left: 0;
+  right: 0;
   flex-shrink: 0;
   width: 100%;
-  padding: max(0.75rem, env(safe-area-inset-top)) 1.25rem 0.75rem;
-  background: var(--bg-canvas);
+  padding: calc(env(safe-area-inset-top, 0px) + 0.75rem) 1.25rem 0.75rem;
+  background-color: #131314;
   border-bottom: 1px solid var(--border-subtle);
-  z-index: 20;
+  z-index: 50;
+}
+
+.header::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: env(safe-area-inset-top, 0px);
+  background-color: #131314;
+  z-index: 51;
+  pointer-events: none;
 }
 
 .headerContent {
@@ -343,7 +359,7 @@
   }
 
   .header {
-    padding: max(0.6rem, env(safe-area-inset-top)) 0.75rem 0.6rem;
+    padding: calc(env(safe-area-inset-top, 0px) + 0.6rem) 0.75rem 0.6rem;
   }
 
   .headerContent {
