@@ -101,6 +101,19 @@ class AgentLoop {
         }
       }
 
+      // 2c. Periodic Responsiveness & Auto-Repair Watchdog (Every ~15 minutes / 3 ticks)
+      if (this._tickCount % 3 === 0) {
+        try {
+          const { hasAnyChannelInFlight } = require('./inFlightChannels')
+          if (!hasAnyChannelInFlight()) {
+            const watchdog = require('./responsivenessWatchdog')
+            await watchdog.runCheck({ discordClient: this._getDiscordClient() })
+          }
+        } catch (wdErr) {
+          logger.warn(`AgentLoop: Responsiveness watchdog error: ${wdErr.message}`)
+        }
+      }
+
       // 3. Proactive "Interjection" check for whitelisted guilds (deprecated in favor of real-time System 1 Gatekeeper)
       if (process.env.LEGACY_PROACTIVE_POLLING === 'true') {
         await this._checkProactiveGuilds()

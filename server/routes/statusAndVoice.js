@@ -71,6 +71,8 @@ function registerStatusAndVoiceRoutes (server, { authManager, coreOrBot, webArti
 
     const discordAdapter = coreOrBot?.getClient?.('discord') || (coreOrBot?.id === 'discord' ? coreOrBot : null)
     const discordOnline = Boolean(discordAdapter?.client?.isReady?.())
+    const watchdog = require('../../util/responsivenessWatchdog')
+    const responsiveness = watchdog.getLastSnapshot()
 
     return res.status(200).json({
       ok: true,
@@ -80,6 +82,7 @@ function registerStatusAndVoiceRoutes (server, { authManager, coreOrBot, webArti
       uptimeSeconds: Math.round(process.uptime()),
       discordOnline,
       nodes,
+      responsiveness,
       voice: {
         tts: hasKokoro() ? `Kokoro-82M (${getActiveVoice()})` : 'Piper',
         activeVoice: getActiveVoice(),
